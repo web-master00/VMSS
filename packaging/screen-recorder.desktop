@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=VMSS
+Comment=Screen recorder — screen, camera, mic, and system audio
+Exec=screen-recorder
+Icon=vmss
+Terminal=false
+Type=Application
+Categories=AudioVideo;Recorder;Utility;
+StartupNotify=true
+Keywords=record;screen;ffmpeg;capture;vmss;
