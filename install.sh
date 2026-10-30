@@ -13,14 +13,27 @@ if [[ "${EUID}" -ne 0 ]]; then
   exec sudo env PREFIX="${PREFIX}" bash "$0" "$@"
 fi
 
-echo "Installing dependencies (ffmpeg, GTK, WebKit, Wayland portal)…"
+pkg_available() {
+  local candidate
+  candidate="$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+  [[ -n "$candidate" && "$candidate" != "(none)" ]]
+}
+if pkg_available gir1.2-webkit2-4.1; then
+  WEBKIT_PKG=gir1.2-webkit2-4.1
+elif pkg_available gir1.2-webkit2-4.0; then
+  WEBKIT_PKG=gir1.2-webkit2-4.0
+else
+  echo "No WebKitGTK package found (gir1.2-webkit2-4.1 or gir1.2-webkit2-4.0)." >&2
+  exit 1
+fi
+echo "Installing dependencies (ffmpeg, GTK, ${WEBKIT_PKG}, Wayland portal)…"
 apt-get update -qq
-apt-get install -y -qq \
+apt-get install -y \
   ffmpeg python3-gi python3-gi-cairo \
-  gir1.2-gtk-3.0 gir1.2-webkit2-4.0 gir1.2-keybinder-3.0 gir1.2-gstreamer-1.0 \
+  gir1.2-gtk-3.0 "${WEBKIT_PKG}" gir1.2-keybinder-3.0 gir1.2-gstreamer-1.0 \
   v4l-utils x11-utils pulseaudio-utils \
   xdg-desktop-portal xdg-desktop-portal-gtk \
-  pipewire pipewire-pulse gstreamer1.0-tools gstreamer1.0-pipewire >/dev/null
+  pipewire pipewire-pulse gstreamer1.0-tools gstreamer1.0-pipewire
 
 echo "Installing app to ${APP_DIR}…"
 rm -rf "${APP_DIR}"
