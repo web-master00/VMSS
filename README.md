@@ -20,6 +20,8 @@ subscription, or cloud upload is required.
   sharing picker.
 - Capture microphone and system audio together.
 - Add a V4L2 webcam as a picture-in-picture overlay.
+- Style that camera with blur, tint, a frame, or rounded corners.
+- Blur the room behind you, or replace it with a color or an image.
 - Use a draggable native teleprompter with formatted text, auto-scroll, hover
   pause, speed control, minimize/maximize, and standalone mode.
 - View a low-latency live preview while preparing a recording.
@@ -53,6 +55,7 @@ and floating recording indicator remain available.
 - For Wayland: XDG Desktop Portal, a desktop-specific portal backend, PipeWire,
   GStreamer, and the `pipewiresrc` GStreamer plugin
 - Optional webcam support: a V4L2-compatible `/dev/video*` device
+- Optional camera background effects: OpenCV (`python3-opencv`), installed by `install.sh`
 
 The included installer installs the required Ubuntu/Debian packages.
 

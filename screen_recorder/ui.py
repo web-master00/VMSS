@@ -18,7 +18,9 @@ except ValueError:
     gi.require_version("WebKit2", "4.0")
 from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
 
+from .background import SegmentationUnavailable, apply_preview, ensure_segmenter
 from .countdown import CountdownOverlay
+from .effects import CameraEffect
 from .devices import (
     PulseAudioMix,
     capture_backend,
@@ -101,6 +103,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._record_preview_source: int | None = None
         self._camera_preview_on = False
         self._camera_preview_device: str | None = None
+        self._camera_effect = CameraEffect()
         self._camera_ready = True
         self._pending_start: dict | None = None
         self._start_wait_source: int | None = None
@@ -264,9 +267,13 @@ class MainWindow(Gtk.ApplicationWindow):
             self._camera_preview_on = bool(payload.get("on", False))
             device = payload.get("device")
             self._camera_preview_device = device if device else None
+            self._camera_effect = CameraEffect.from_payload(payload)
+            self._warn_if_background_unavailable()
             self._set_camera_preview_timer()
             if not self._camera_preview_on:
                 self._run_js("window.nexus && window.nexus.setLiveCameraFrame(null);")
+        elif action == "browse_background":
+            self._browse_background()
         elif action == "get_sync_profile":
             self._push_sync_profile(payload)
         elif action == "save_sync_profile":
@@ -696,9 +703,19 @@ class MainWindow(Gtk.ApplicationWindow):
             self._live_preview_busy = False
             return False
 
+        effect = self._camera_effect
+
         def work() -> None:
             cam_path = capture_camera_frame(camera_device, CAMERA_PREVIEW_PATH)
-            GLib.idle_add(self._on_live_camera_frame, cam_path)
+            shown = cam_path
+            if cam_path is not None and effect.affects_picture:
+                try:
+                    shown = apply_preview(cam_path, effect)
+                except SegmentationUnavailable:
+                    shown = cam_path
+                except Exception:  # noqa: BLE001
+                    shown = cam_path
+            GLib.idle_add(self._on_live_camera_frame, shown)
 
         threading.Thread(target=work, daemon=True).start()
         return True
@@ -886,6 +903,39 @@ class MainWindow(Gtk.ApplicationWindow):
         self._push_library()
         self._js_busy(None, f"Deleted {len(deleted)} recording(s).")
 
+    def _warn_if_background_unavailable(self) -> None:
+        effect = self._camera_effect
+        if not effect.needs_segmentation:
+            return
+        try:
+            effect.validate()
+            ensure_segmenter()
+        except (RuntimeError, SegmentationUnavailable) as exc:
+            self._js_status(str(exc))
+
+    def _browse_background(self) -> None:
+        dialog = Gtk.FileChooserDialog(
+            title="Choose background image",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Select", Gtk.ResponseType.OK)
+        image_filter = Gtk.FileFilter()
+        image_filter.set_name("Images")
+        image_filter.add_mime_type("image/png")
+        image_filter.add_mime_type("image/jpeg")
+        image_filter.add_pattern("*.png")
+        image_filter.add_pattern("*.jpg")
+        image_filter.add_pattern("*.jpeg")
+        dialog.add_filter(image_filter)
+        response = dialog.run()
+        if response == Gtk.ResponseType.OK and dialog.get_filename():
+            self._run_js(
+                "window.nexus && window.nexus.setBackgroundImage("
+                f"{json.dumps(dialog.get_filename())});"
+            )
+        dialog.destroy()
+
     def _browse_folder(self) -> None:
         dialog = Gtk.FileChooserDialog(
             title="Choose output folder",
@@ -951,6 +1001,9 @@ class MainWindow(Gtk.ApplicationWindow):
             )
             wayland_capture = payload.get("_wayland_capture")
             source = wayland_capture.source if isinstance(wayland_capture, WaylandCapture) else None
+            effect = CameraEffect.from_payload(payload)
+            if payload.get("include_camera"):
+                effect.validate()
             config = RecordConfig(
                 output_dir=out,
                 include_screen=bool(payload.get("include_screen", True)),
@@ -967,6 +1020,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 screen_height=source.height if source is not None else None,
                 audio_advance_ms=self._audio_advance_from_payload(payload),
                 screen_mask_rect=None,
+                effect=effect,
             )
             self._active_audio_advance_ms = config.audio_advance_ms
             # If prep skipped mix (legacy path), build it now.
@@ -996,6 +1050,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 "info",
                 "Recording started",
                 f"file={path} · screen={config.include_screen} · camera={config.include_camera} "
+                f"· look={config.effect.describe()} "
                 f"· mic={config.mic_device or '-'} · system={config.system_device or '-'} "
                 f"· audio={config.audio_device or '-'}",
             )
@@ -1067,6 +1122,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._emit_log("info", "ffmpeg argv", cmd_summary.get("command", ""))
         except Exception as exc:  # noqa: BLE001
             self._emit_log("error", "Could not start recording", str(exc) or repr(exc))
+            self.app.recorder.close_camera_feed()
             self._teleprompter.hide()
             self._close_wayland_capture()
             self._teardown_pulse_mix()
@@ -1105,6 +1161,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 recorder.last_stderr or detail,
             )
             self._js_busy(None, f"Could not start: {detail}")
+            self.app.recorder.close_camera_feed()
             self._close_wayland_capture()
             self._teardown_pulse_mix()
             self._set_main_window_visible(True)

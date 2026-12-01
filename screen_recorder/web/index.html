@@ -175,6 +175,41 @@
             <div class="device-menu" id="camMenu" hidden role="listbox"></div>
           </div>
 
+          <div class="look-card" id="lookCard" hidden>
+            <div>
+              <strong>Camera look</strong>
+              <p>Blur, tint, frame, and rounded corners change the whole camera. Background effects keep you sharp and replace the room.</p>
+            </div>
+            <div>
+              <span class="look-label">Whole camera</span>
+              <div class="chip-row" id="styleChips">
+                <button type="button" class="chip" data-style="blur" aria-pressed="false">Blur</button>
+                <button type="button" class="chip" data-style="warm" aria-pressed="false">Warm</button>
+                <button type="button" class="chip" data-style="cool" aria-pressed="false">Cool</button>
+                <button type="button" class="chip" data-style="mono" aria-pressed="false">Mono</button>
+                <button type="button" class="chip" data-style="frame" aria-pressed="false">Frame</button>
+                <button type="button" class="chip" data-style="rounded" aria-pressed="false">Rounded</button>
+              </div>
+            </div>
+            <div>
+              <span class="look-label">Background</span>
+              <div class="chip-row" id="bgChips">
+                <button type="button" class="chip" data-bg="off" aria-pressed="true">Off</button>
+                <button type="button" class="chip" data-bg="blur" aria-pressed="false">Blur room</button>
+                <button type="button" class="chip" data-bg="color" aria-pressed="false">Color</button>
+                <button type="button" class="chip" data-bg="image" aria-pressed="false">Image</button>
+              </div>
+            </div>
+            <div class="look-extra" id="bgColorRow" hidden>
+              <label for="bgColor">Color</label>
+              <input id="bgColor" type="color" value="#241430" aria-label="Background color" />
+            </div>
+            <div class="look-extra" id="bgImageRow" hidden>
+              <input id="bgImage" type="text" readonly placeholder="Choose a background image" />
+              <button type="button" class="ghost-btn" id="btnBgImage">Browse</button>
+            </div>
+          </div>
+
           <div class="source-card" data-source="mic">
             <label class="source-main" for="srcMic">
               <input type="checkbox" id="srcMic" checked />

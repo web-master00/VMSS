@@ -36,6 +36,15 @@ const state = {
     saved: false,
     requiresReview: false,
   },
+  look: {
+    blur: false,
+    tint: "none",
+    frame: false,
+    rounded: false,
+    background: "off",
+    color: "#241430",
+    image: "",
+  },
   calibrationTake: false,
   currentView: "sources",
   libraryPreviewRequested: false,
@@ -91,6 +100,7 @@ function setBusy(mode, title, detail) {
   if (title || detail) {
     setStatus(detail || title);
   }
+  updateLookCard();
 }
 
 function clearBusy() {
@@ -111,6 +121,7 @@ function clearBusy() {
   if (wasSaving && !state.recording) {
     $("btnStop").disabled = true;
   }
+  updateLookCard();
 }
 
 function formatTime(total) {
@@ -190,6 +201,7 @@ function syncCameraPreview() {
   bridge("camera_preview", {
     on: !!want,
     device: want ? state.selected.camera : null,
+    ...cameraEffectPayload(),
   });
   if (!want) {
     $("liveCamera").hidden = true;
@@ -499,6 +511,7 @@ function setRecordingUI(on) {
     if (el) el.disabled = on;
   });
   setChevronsEnabled(!on);
+  updateLookCard();
   if (on) {
     state.elapsed = 0;
     updateCapacityUI();
@@ -698,6 +711,57 @@ function applyDevices(data) {
 
   setChevronsEnabled(!state.recording);
   updateViewportLayout();
+  updateLookCard();
+}
+
+function cameraEffectPayload() {
+  return {
+    camera_blur: state.look.blur,
+    camera_tint: state.look.tint,
+    camera_frame: state.look.frame,
+    camera_rounded: state.look.rounded,
+    background: state.look.background,
+    background_color: state.look.color,
+    background_image: state.look.image,
+  };
+}
+
+function renderLook() {
+  document.querySelectorAll("#styleChips .chip").forEach((chip) => {
+    const style = chip.dataset.style;
+    const pressed =
+      style === "blur"
+        ? state.look.blur
+        : style === "frame"
+          ? state.look.frame
+          : style === "rounded"
+            ? state.look.rounded
+            : state.look.tint === style;
+    chip.setAttribute("aria-pressed", pressed ? "true" : "false");
+  });
+  document.querySelectorAll("#bgChips .chip").forEach((chip) => {
+    chip.setAttribute("aria-pressed", chip.dataset.bg === state.look.background ? "true" : "false");
+  });
+  const colorRow = $("bgColorRow");
+  const imageRow = $("bgImageRow");
+  if (colorRow) colorRow.hidden = state.look.background !== "color";
+  if (imageRow) imageRow.hidden = state.look.background !== "image";
+  const image = $("bgImage");
+  if (image) image.value = state.look.image || "";
+  const color = $("bgColor");
+  if (color && color.value !== state.look.color) color.value = state.look.color;
+}
+
+function updateLookCard() {
+  const card = $("lookCard");
+  if (!card) return;
+  const camera = $("srcCamera");
+  card.hidden = !(camera && camera.checked);
+  const locked = state.recording || !!state.busy;
+  card.querySelectorAll("button, input").forEach((el) => {
+    el.disabled = locked;
+  });
+  renderLook();
 }
 
 function collectConfig() {
@@ -707,6 +771,7 @@ function collectConfig() {
     include_mic: $("srcMic").checked,
     include_system: $("srcSystem").checked,
     camera_device: state.selected.camera,
+    ...cameraEffectPayload(),
     mic_device: state.selected.mic,
     system_device: state.selected.system,
     output_dir: $("outPath").value,
@@ -747,6 +812,12 @@ window.nexus = {
   setDevices(data) {
     applyDevices(data);
     requestSyncProfile();
+  },
+  setBackgroundImage(path) {
+    state.look.image = path || "";
+    state.look.background = "image";
+    renderLook();
+    syncCameraPreview();
   },
   setSyncProfile(profile) {
     state.sync.audioAdvanceMs = Number(profile && profile.audio_advance_ms) || 0;
@@ -1050,8 +1121,37 @@ $("btnDeleteAllRecordings").addEventListener("click", () => {
 
 $("srcCamera").addEventListener("change", () => {
   updateViewportLayout();
+  updateLookCard();
   syncCameraPreview();
   requestSyncProfile();
+});
+document.querySelectorAll("#styleChips .chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    if (chip.disabled) return;
+    const style = chip.dataset.style;
+    if (style === "blur") state.look.blur = !state.look.blur;
+    else if (style === "frame") state.look.frame = !state.look.frame;
+    else if (style === "rounded") state.look.rounded = !state.look.rounded;
+    else state.look.tint = state.look.tint === style ? "none" : style;
+    renderLook();
+    syncCameraPreview();
+  });
+});
+document.querySelectorAll("#bgChips .chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    if (chip.disabled) return;
+    state.look.background = chip.dataset.bg || "off";
+    renderLook();
+    syncCameraPreview();
+  });
+});
+$("bgColor").addEventListener("input", () => {
+  state.look.color = $("bgColor").value;
+  syncCameraPreview();
+});
+$("btnBgImage").addEventListener("click", () => {
+  if (state.recording || state.busy) return;
+  bridge("browse_background");
 });
 $("srcScreen").addEventListener("change", () => {
   updateViewportLayout();

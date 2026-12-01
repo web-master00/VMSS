@@ -9,12 +9,14 @@ import signal
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from .background import CameraFeed
 from .devices import require_ffmpeg, screen_size
+from .effects import CameraEffect, camera_capture_size, camera_filter
 from .preview import RECORD_PREVIEW_PATH
 
 # A positive calibration advances audio relative to video. It is deliberately
@@ -49,6 +51,11 @@ class RecordConfig:
     # Rectangle occupied by the native teleprompter. It is painted over in the
     # captured video so the user can read it without it appearing in the take.
     screen_mask_rect: tuple[int, int, int, int] | None = None
+    effect: CameraEffect = field(default_factory=CameraEffect)
+    # Set when a segmented camera is fed as raw BGR instead of a V4L2 device.
+    camera_feed: str | None = None
+    camera_feed_fd: int | None = None
+    camera_feed_size: tuple[int, int] | None = None
 
 
 class Recorder:
@@ -62,6 +69,8 @@ class Recorder:
         self._first_stderr_mono: float | None = None
         self._input_events: list[dict] = []
         self._expected_video_frame_bytes: int | None = None
+        self._camera_feed: CameraFeed | None = None
+        self._feed_lock = threading.Lock()
 
     @property
     def is_recording(self) -> bool:
@@ -113,8 +122,31 @@ class Recorder:
         config.output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         output = config.output_dir / f"recording-{stamp}.mp4"
+        feed: CameraFeed | None = None
+        if config.include_camera and config.effect.needs_segmentation:
+            if not config.camera_device:
+                raise RuntimeError("No camera selected")
+            config.effect.validate()
+            feed = CameraFeed()
+            try:
+                fd, feed_size = feed.start(
+                    config.camera_device,
+                    camera_capture_size(config.include_screen),
+                    config.effect,
+                )
+            except Exception:
+                feed.stop()
+                raise
+            config.camera_feed_fd = fd
+            config.camera_feed = f"pipe:{fd}"
+            config.camera_feed_size = feed_size
+            self._camera_feed = feed
 
-        cmd = self._build_command(ffmpeg, config, output)
+        try:
+            cmd = self._build_command(ffmpeg, config, output)
+        except Exception:
+            self.close_camera_feed()
+            raise
         summary = self._summarize_command(cmd, config)
         summary["timeline"] = self._timeline_plan(config)
         summary["capture_profile"] = (
@@ -144,14 +176,24 @@ class Recorder:
         self._output_path = output
 
         self._spawn_mono = time.monotonic()
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if config.screen_backend == "rawvideo" else subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=os.environ.copy(),
-            start_new_session=True,
-        )
+        pass_fds: tuple[int, ...] = ()
+        if config.camera_feed_fd is not None:
+            pass_fds = (config.camera_feed_fd,)
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if config.screen_backend == "rawvideo" else subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=os.environ.copy(),
+                start_new_session=True,
+                pass_fds=pass_fds,
+            )
+        except Exception:
+            self.close_camera_feed()
+            raise
+        if feed is not None:
+            feed.handoff_read_fd()
         summary["pid"] = str(self._proc.pid)
         summary["spawn_iso"] = datetime.now().isoformat(timespec="milliseconds")
 
@@ -181,8 +223,12 @@ class Recorder:
             )
             n += 1
         if config.include_camera:
+            if config.camera_feed:
+                source = f"segmented {config.camera_feed} {config.effect.describe()}"
+            else:
+                source = f"v4l2 {config.camera_device} look={config.effect.describe()}"
             parts.append(
-                f"[{n}] CAMERA v4l2 {config.camera_device} wallclock=yes "
+                f"[{n}] CAMERA {source} wallclock=yes "
                 f"(native ~30 fps in → filter locks to {config.fps})"
             )
         return " | ".join(parts) if parts else "(none)"
@@ -219,39 +265,49 @@ class Recorder:
             ),
         }
 
+    def close_camera_feed(self) -> None:
+        with self._feed_lock:
+            feed = self._camera_feed
+            self._camera_feed = None
+        if feed is not None:
+            feed.stop()
+
     def stop(self, timeout: float = 15.0) -> None:
         proc = self._proc
-        if proc is None or proc.poll() is not None:
-            return
-        if proc.stdin is not None:
+        try:
+            if proc is None or proc.poll() is not None:
+                return
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
             try:
-                proc.stdin.close()
-            except OSError:
-                pass
-
-        try:
-            os.killpg(proc.pid, signal.SIGINT)
-        except ProcessLookupError:
-            return
-
-        try:
-            proc.wait(timeout=timeout)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGINT)
             except ProcessLookupError:
+                return
+
+            try:
+                proc.wait(timeout=timeout)
+                return
+            except subprocess.TimeoutExpired:
                 pass
+
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        finally:
+            self.close_camera_feed()
 
     def _watch(self) -> None:
         proc = self._proc
@@ -269,9 +325,12 @@ class Recorder:
             chunks.append(line)
             low = line.lower()
             kind = None
-            if "x11grab" in low or "rawvideo" in low:
+            if "v4l2" in low or "/dev/video" in low:
+                kind = "camera"
+            elif "x11grab" in low or "pipe:0" in low:
                 kind = "screen"
-            elif "v4l2" in low or "/dev/video" in low:
+            elif "rawvideo" in low or "pipe:" in low:
+                # The segmented camera is a raw pipe other than the Wayland screen.
                 kind = "camera"
             elif "pulse" in low or "vmss_mix" in low:
                 kind = "audio"
@@ -288,6 +347,7 @@ class Recorder:
         code = proc.wait()
         self._stderr_full = "".join(chunks)
         self._stderr_tail = "".join(chunks[-40:])
+        self.close_camera_feed()
         callback = self._on_stopped
         self._proc = None
         if callback:
@@ -563,9 +623,7 @@ class Recorder:
         if config.include_camera:
             # Full-frame cam-only uses 1280x720; PiP uses 640x360. This cam's MJPEG
             # modes are 30 fps only — requesting 25 made probe hang on "pixel format none".
-            cam_cap_w, cam_cap_h = (
-                (1280, 720) if not config.include_screen else (640, 360)
-            )
+            cam_cap_w, cam_cap_h = camera_capture_size(config.include_screen)
             cmd += [
                 "-thread_queue_size",
                 video_queue,
@@ -573,22 +631,39 @@ class Recorder:
                 "nobuffer",
                 "-use_wallclock_as_timestamps",
                 "1",
-                # Keep the MJPEG probe short so it does not accumulate stale audio.
-                "-probesize",
-                "1000000",
-                "-analyzeduration",
-                "500000",
-                "-f",
-                "v4l2",
-                "-input_format",
-                "mjpeg",
-                "-framerate",
-                "30",
-                "-video_size",
-                f"{cam_cap_w}x{cam_cap_h}",
-                "-i",
-                config.camera_device or "",
             ]
+            if config.camera_feed:
+                feed_w, feed_h = config.camera_feed_size or (cam_cap_w, cam_cap_h)
+                cmd += [
+                    "-f",
+                    "rawvideo",
+                    "-pixel_format",
+                    "bgr24",
+                    "-framerate",
+                    "30",
+                    "-video_size",
+                    f"{feed_w}x{feed_h}",
+                    "-i",
+                    config.camera_feed,
+                ]
+            else:
+                cmd += [
+                    # Keep the MJPEG probe short so it does not accumulate stale audio.
+                    "-probesize",
+                    "1000000",
+                    "-analyzeduration",
+                    "500000",
+                    "-f",
+                    "v4l2",
+                    "-input_format",
+                    "mjpeg",
+                    "-framerate",
+                    "30",
+                    "-video_size",
+                    f"{cam_cap_w}x{cam_cap_h}",
+                    "-i",
+                    config.camera_device or "",
+                ]
             camera_i = idx
             idx += 1
 
@@ -607,16 +682,20 @@ class Recorder:
         # so overlay still lines up real moments.
         if screen_i is not None and camera_i is not None:
             margin = config.camera_margin
+            cam = camera_filter(
+                config.effect,
+                camera_i,
+                fps,
+                "cam",
+                pip=(config.camera_width, config.camera_height),
+            )
             filters.append(
                 f"[{screen_i}:v]fps={fps},{mask_filter}format=yuv420p[bg];"
-                f"[{camera_i}:v]fps={fps},"
-                f"scale={config.camera_width}:{config.camera_height}:force_original_aspect_ratio=decrease,"
-                f"pad={config.camera_width}:{config.camera_height}:(ow-iw)/2:(oh-ih)/2,"
-                f"format=yuv420p[cam];"
+                f"{cam};"
                 f"[bg][cam]overlay=W-w-{margin}:H-h-{margin}:format=auto:eof_action=repeat[vout]"
             )
         elif camera_i is not None:
-            filters.append(f"[{camera_i}:v]fps={fps},format=yuv420p[vout]")
+            filters.append(camera_filter(config.effect, camera_i, fps, "vout", pip=None))
         else:
             assert screen_i is not None
             filters.append(f"[{screen_i}:v]fps={fps},{mask_filter}format=yuv420p[vout]")

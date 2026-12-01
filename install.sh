@@ -29,7 +29,7 @@ fi
 echo "Installing dependencies (ffmpeg, GTK, ${WEBKIT_PKG}, Wayland portal)…"
 apt-get update -qq
 apt-get install -y \
-  ffmpeg python3-gi python3-gi-cairo \
+  ffmpeg python3-gi python3-gi-cairo python3-opencv \
   gir1.2-gtk-3.0 "${WEBKIT_PKG}" gir1.2-keybinder-3.0 gir1.2-gstreamer-1.0 \
   v4l-utils x11-utils pulseaudio-utils \
   xdg-desktop-portal xdg-desktop-portal-gtk \
