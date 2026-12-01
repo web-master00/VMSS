@@ -8,7 +8,15 @@ from unittest.mock import patch
 
 import numpy as np
 
-from screen_recorder.background import MODEL_PATH, SegmentationUnavailable, blend, ensure_segmenter
+from screen_recorder.background import (
+    MODEL_PATH,
+    SegmentationUnavailable,
+    blend,
+    ensure_segmenter,
+    hold_mask,
+    snap_mask_edges,
+    solidify_mask,
+)
 from screen_recorder.effects import CameraEffect, camera_filter, preview_filter
 from screen_recorder.recorder import RecordConfig, Recorder
 
@@ -107,6 +115,41 @@ class BackgroundBlendTests(unittest.TestCase):
         mask = np.ones((4, 4), dtype=np.float32)
         mixed = blend(frame, mask, CameraEffect(background="blur"))
         self.assertTrue(np.array_equal(mixed, frame))
+
+    def test_a_hole_in_the_person_is_filled(self) -> None:
+        mask = np.ones((32, 32), dtype=np.float32)
+        mask[14:18, 14:18] = 0
+        solid = solidify_mask(mask)
+        self.assertGreater(float(solid[16, 16]), 0.8)
+
+    def test_a_still_shoulder_stays_through_a_dropout(self) -> None:
+        high = np.full((4, 4), 0.85, dtype=np.float32)
+        low = np.full((4, 4), 0.15, dtype=np.float32)
+        held = high
+        for _ in range(15):
+            held = hold_mask(low, held, motion=0.0, dt=1.0 / 30.0)
+        self.assertGreater(float(held[0, 0]), 0.5)
+
+    def test_movement_lets_the_mask_go(self) -> None:
+        high = np.full((4, 4), 0.85, dtype=np.float32)
+        low = np.full((4, 4), 0.15, dtype=np.float32)
+        held = high
+        for _ in range(4):
+            held = hold_mask(low, held, motion=0.2, dt=1.0 / 30.0)
+        self.assertLess(float(held[0, 0]), 0.35)
+
+    def test_the_mask_snaps_to_a_real_edge(self) -> None:
+        frame = np.zeros((48, 48, 3), dtype=np.uint8)
+        frame[:, 24:] = 255
+        mask = np.zeros((48, 48), dtype=np.float32)
+        mask[:, 18:] = 1
+        import cv2
+
+        soft = cv2.GaussianBlur(mask, (0, 0), 4)
+        snapped = snap_mask_edges(soft, frame)
+        raw_step = abs(float(soft[:, 25].mean() - soft[:, 23].mean()))
+        snap_step = abs(float(snapped[:, 25].mean() - snapped[:, 23].mean()))
+        self.assertGreater(snap_step, raw_step)
 
     def test_model_mask_has_the_frame_shape(self) -> None:
         if not MODEL_PATH.is_file():

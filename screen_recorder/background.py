@@ -4,6 +4,11 @@ The segmentation graph is Google's MediaPipe selfie model (Apache-2.0),
 converted to a float32 frozen graph that OpenCV's DNN module can run.
 Pixels are RGB in the 0..1 range. The output is a 256x256 mask where
 higher values are the person.
+
+Each frame is only a guess, and a black top against a dark chair makes
+that guess flip. The mask is closed up, held across time (slow to let go
+while the picture is still, quick while the person moves), then snapped
+to the real edges of the frame.
 """
 
 from __future__ import annotations
@@ -32,10 +37,19 @@ class _Segmenter:
         self._net = None
         self._image_key: tuple[str, int, int, int] | None = None
         self._image = None
+        self._prev_mask = None
+        self._prev_gray = None
+        self._prev_time: float | None = None
 
     def ensure(self) -> None:
         with self._lock:
             self._load()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._prev_mask = None
+            self._prev_gray = None
+            self._prev_time = None
 
     def mask(self, frame):  # noqa: ANN001
         import numpy as np
@@ -43,14 +57,37 @@ class _Segmenter:
         with self._lock:
             net = self._load()
             cv2 = _cv2()
-            blob = cv2.dnn.blobFromImage(frame, 1.0 / 255.0, (256, 256), swapRB=True)
+            boosted = _boost_contrast(frame)
+            blob = cv2.dnn.blobFromImage(boosted, 1.0 / 255.0, (256, 256), swapRB=True)
             net.setInput(blob)
             output = net.forward()
-            small = np.array(output[0, 0], dtype=np.float32)
-            height, width = frame.shape[:2]
-            resized = cv2.resize(small, (width, height), interpolation=cv2.INTER_LINEAR)
-            softened = cv2.GaussianBlur(resized, (0, 0), 2.0)
-            return np.clip(softened, 0.0, 1.0)
+            small = solidify_mask(np.array(output[0, 0], dtype=np.float32))
+            now = time.monotonic()
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gray_small = cv2.resize(gray, (64, 36), interpolation=cv2.INTER_AREA)
+            if self._prev_time is not None and now - self._prev_time > 1.5:
+                self._prev_mask = None
+            motion = 0.0
+            dt = 1.0 / 30.0
+            if (
+                self._prev_gray is not None
+                and self._prev_gray.shape == gray_small.shape
+            ):
+                motion = float(
+                    np.mean(
+                        np.abs(
+                            gray_small.astype(np.float32)
+                            - self._prev_gray.astype(np.float32)
+                        )
+                    )
+                ) / 255.0
+            if self._prev_time is not None:
+                dt = now - self._prev_time
+            held = hold_mask(small, self._prev_mask, motion, dt)
+            self._prev_mask = held
+            self._prev_gray = gray_small
+            self._prev_time = now
+            return snap_mask_edges(held, frame)
 
     def background_for(self, frame, effect: CameraEffect):  # noqa: ANN001
         cv2 = _cv2()
@@ -106,6 +143,105 @@ _SEGMENTER = _Segmenter()
 
 def ensure_segmenter() -> None:
     _SEGMENTER.ensure()
+
+
+def reset_segmenter() -> None:
+    _SEGMENTER.reset()
+
+
+def _boost_contrast(frame):  # noqa: ANN001, ANN202
+    """Give the model a little more separation between close shades.
+
+    The recorded frame is left alone. Only the tensor the network sees is boosted.
+    """
+    import numpy as np
+
+    lifted = frame.astype(np.float32)
+    lifted = (lifted - 128.0) * 1.12 + 128.0
+    return np.clip(lifted, 0, 255).astype(np.uint8)
+
+
+def solidify_mask(mask):  # noqa: ANN001, ANN202
+    """Fill holes in dark clothing, then grow the person by a pixel or two."""
+    import numpy as np
+
+    cv2 = _cv2()
+    values = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    grow_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    closed = cv2.morphologyEx(values, cv2.MORPH_CLOSE, close_kernel)
+    grown = cv2.dilate(closed, grow_kernel, iterations=1)
+    return np.clip(grown, 0.0, 1.0).astype(np.float32)
+
+
+def _time_constants(motion: float) -> tuple[float, float]:
+    """Return appear and disappear time constants in seconds.
+
+    A still picture lets go of the person slowly, so a shoulder that the
+    model drops for part of a second stays put. Real movement lets go quickly,
+    so the outline does not trail behind.
+    """
+    span = (motion - 0.012) / (0.09 - 0.012)
+    span = min(1.0, max(0.0, span))
+    span = span * span * (3.0 - 2.0 * span)
+    disappear = 0.90 + span * (0.04 - 0.90)
+    return 0.028, disappear
+
+
+def hold_mask(current, previous, motion: float, dt: float):  # noqa: ANN001, ANN202
+    """Blend this frame's mask with the last one. New person appears quickly."""
+    import numpy as np
+
+    current = np.clip(current, 0.0, 1.0).astype(np.float32)
+    if previous is None or getattr(previous, "shape", None) != current.shape:
+        return current.copy()
+    dt = min(max(float(dt), 0.0), 0.4)
+    appear_tau, disappear_tau = _time_constants(float(motion))
+    previous = previous.astype(np.float32)
+    tau = np.where(current >= previous, appear_tau, disappear_tau).astype(np.float32)
+    alpha = (1.0 - np.exp(-dt / tau)).astype(np.float32)
+    mixed = previous + alpha * (current - previous)
+    return np.clip(mixed, 0.0, 1.0).astype(np.float32)
+
+
+def _guided_filter(guide, src, radius: int, eps: float):  # noqa: ANN001, ANN202
+    cv2 = _cv2()
+    kernel = (radius * 2 + 1, radius * 2 + 1)
+    mean_i = cv2.boxFilter(guide, -1, kernel)
+    mean_p = cv2.boxFilter(src, -1, kernel)
+    mean_ip = cv2.boxFilter(guide * src, -1, kernel)
+    cov_ip = mean_ip - mean_i * mean_p
+    mean_ii = cv2.boxFilter(guide * guide, -1, kernel)
+    var_i = mean_ii - mean_i * mean_i
+    a = cov_ip / (var_i + eps)
+    b = mean_p - a * mean_i
+    mean_a = cv2.boxFilter(a, -1, kernel)
+    mean_b = cv2.boxFilter(b, -1, kernel)
+    return mean_a * guide + mean_b
+
+
+def snap_mask_edges(mask, frame):  # noqa: ANN001, ANN202
+    """Move the soft mask onto the real edges in the camera frame."""
+    import numpy as np
+
+    cv2 = _cv2()
+    height, width = frame.shape[:2]
+    guide = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32) * (1.0 / 255.0)
+    src = mask.astype(np.float32)
+    if src.shape[:2] != (height, width):
+        src = cv2.resize(src, (width, height), interpolation=cv2.INTER_LINEAR)
+    long_side = max(height, width)
+    if long_side > 720:
+        scale = 720.0 / long_side
+        small_w = max(1, int(round(width * scale)))
+        small_h = max(1, int(round(height * scale)))
+        guide_s = cv2.resize(guide, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        src_s = cv2.resize(src, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        filtered = _guided_filter(guide_s, src_s, 6, 0.01)
+        filtered = cv2.resize(filtered, (width, height), interpolation=cv2.INTER_LINEAR)
+    else:
+        filtered = _guided_filter(guide, src, 8, 0.008)
+    return np.clip(filtered, 0.0, 1.0).astype(np.float32)
 
 
 def _cv2():  # noqa: ANN202
@@ -209,6 +345,7 @@ class CameraFeed:
     def start(self, device: str, size: tuple[int, int], effect: CameraEffect) -> tuple[int, tuple[int, int]]:
         if effect.needs_segmentation:
             ensure_segmenter()
+            reset_segmenter()
             effect.validate()
         width, height = size
         read_fd, write_fd = os.pipe()
