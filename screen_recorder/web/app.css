@@ -130,8 +130,13 @@ select:focus, input:focus { border-color: rgba(255, 122, 184, 0.55); }
   object-fit: contain;
 }
 
-.session-chip {
+.update-btn {
   margin-left: auto;
+  min-height: 36px;
+  padding: 0 14px;
+}
+.session-chip {
+  margin-left: 0;
   font-size: 0.82rem;
   color: var(--muted);
   padding: 0.4rem 0.8rem;

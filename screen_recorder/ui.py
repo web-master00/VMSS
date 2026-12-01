@@ -19,6 +19,7 @@ except ValueError:
 from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
 
 from .background import SegmentationUnavailable, apply_preview, ensure_segmenter
+from .update import relaunch_installed_app, update_from_github
 from .countdown import CountdownOverlay
 from .effects import CameraEffect
 from .devices import (
@@ -119,6 +120,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._calibration_take = False
         self._capture_backend = capture_backend()
         self._wayland_capture: WaylandCapture | None = None
+        self._updating = False
 
         self.webview = WebKit2.WebView()
         self.webview.connect("web-process-terminated", self._on_web_process_terminated)
@@ -282,6 +284,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self._reset_sync_profile(payload)
         elif action == "browse":
             self._browse_folder()
+        elif action == "update":
+            self._update_from_github()
         elif action == "teleprompter_start":
             self._start_teleprompter(payload)
         elif action == "start":
@@ -935,6 +939,36 @@ class MainWindow(Gtk.ApplicationWindow):
                 f"{json.dumps(dialog.get_filename())});"
             )
         dialog.destroy()
+
+    def _update_from_github(self) -> None:
+        if self._updating:
+            return
+        if self.app.recorder.is_recording or self._countdown.is_running:
+            self._js_busy(None, "Stop the recording before updating.")
+            return
+        self._updating = True
+
+        def work() -> None:
+            try:
+                update_from_github()
+            except Exception as exc:  # noqa: BLE001
+                GLib.idle_add(self._finish_update, False, str(exc) or exc.__class__.__name__)
+                return
+            GLib.idle_add(self._finish_update, True, "")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_update(self, ok: bool, detail: str) -> bool:
+        self._updating = False
+        if not ok:
+            self._emit_log("error", "Update failed", detail)
+            self._js_busy(None, f"Update failed: {detail}")
+            return False
+        self._emit_log("info", "Update installed", "Restarting VMSS")
+        self._js_status("Updated. Restarting VMSS…")
+        relaunch_installed_app()
+        self.app.quit()
+        return False
 
     def _browse_folder(self) -> None:
         dialog = Gtk.FileChooserDialog(

@@ -506,7 +506,7 @@ function setRecordingUI(on) {
       el.disabled = on;
     }
   });
-  ["syncOffset", "btnClapTest", "btnSaveSync", "btnResetSync"].forEach((id) => {
+  ["syncOffset", "btnClapTest", "btnSaveSync", "btnResetSync", "btnUpdate"].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = on;
   });
@@ -1034,6 +1034,16 @@ $("btnStop").addEventListener("click", () => {
   if (!state.recording || state.busy === "saving") return;
   setBusy("saving", "Saving recording", "Finalizing your take — please wait…");
   bridge("stop");
+});
+$("btnUpdate").addEventListener("click", () => {
+  if (state.recording || state.busy) return;
+  if (!confirm("Download the latest VMSS from GitHub and reinstall it?")) return;
+  setBusy(
+    "working",
+    "Updating VMSS",
+    "Downloading the latest version. Approve the password prompt if Ubuntu asks.",
+  );
+  bridge("update");
 });
 $("btnRefresh").addEventListener("click", () => {
   if (state.busy) return;
