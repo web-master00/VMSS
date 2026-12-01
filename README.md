@@ -10,6 +10,10 @@ without configuring a full live-streaming studio.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+**[Download VMSS for Ubuntu (.deb)](https://github.com/web-master00/VMSS/raw/main/dist/vmss_0.1.0_all.deb)**
+
+Open the downloaded file and press **Install**. Ubuntu adds VMSS to the app menu and installs the packages it needs. No terminal is required.
+
 **Free and open source.** VMSS runs locally on your computer: no account,
 subscription, or cloud upload is required.
 
@@ -69,8 +73,14 @@ cd VMSS
 bash install.sh
 ```
 
-The script installs VMSS system-wide and creates an app-menu entry. Launch it
-from the application menu or run:
+The script installs VMSS system-wide and creates an app-menu entry. The same
+package is linked at the top of this page. To rebuild it:
+
+```bash
+bash packaging/build-deb.sh
+```
+
+Launch VMSS from the application menu or run:
 
 ```bash
 screen-recorder

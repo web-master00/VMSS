@@ -13,7 +13,8 @@ htmlcov/
 venv/
 env/
 build/
-dist/
+dist/*
+!dist/*.deb
 *.egg-info/
 
 # Local editor and operating-system files
