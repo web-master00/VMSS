@@ -182,6 +182,24 @@ class BackgroundBlendTests(unittest.TestCase):
         fringe = int(((smooth > 0.2) & (smooth < 0.8)).sum())
         self.assertGreater(fringe, 20)
 
+    def test_a_hole_inside_the_outline_is_filled(self) -> None:
+        mask = np.zeros((80, 80), dtype=np.float32)
+        yy, xx = np.ogrid[:80, :80]
+        outer = (yy - 40) ** 2 + (xx - 40) ** 2 <= 28 ** 2
+        inner = (yy - 40) ** 2 + (xx - 40) ** 2 <= 8 ** 2
+        mask[outer] = 1.0
+        mask[inner] = 0.0
+        smooth = smooth_silhouette(mask)
+        self.assertGreater(float(smooth[40, 40]), 0.95)
+
+    def test_a_gap_open_to_the_room_stays_open(self) -> None:
+        mask = np.ones((60, 80), dtype=np.float32)
+        mask[:, :5] = 0.0
+        mask[20:40, 5:40] = 0.0
+        smooth = smooth_silhouette(mask)
+        self.assertLess(float(smooth[30, 20]), 0.2)
+        self.assertGreater(float(smooth[10, 50]), 0.95)
+
     def test_a_hole_in_the_person_is_filled(self) -> None:
         mask = np.ones((32, 32), dtype=np.float32)
         mask[14:18, 14:18] = 0

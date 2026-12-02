@@ -8,10 +8,11 @@ effect downloads ONNX Runtime into the VMSS data folder.
 
 If that library is not available, the cut falls back to Google's
 MediaPipe selfie model (Apache-2.0). That mask is only a 256x256 guess,
-so it is closed up before use. Stray hairs are folded into a smooth
-head-and-body silhouette: the person stays solid, and only the rim
-fades. While the next matte is computing, the last one is shifted onto
-the current frame so the room does not sit on the person.
+so it is closed up before use. Stray hairs are folded into one outline
+of the head and body. The inside of that outline stays solid, including
+where a hand crosses the body. Only the rim against the room fades.
+While the next matte is computing, the last one is shifted onto the
+current frame so the room does not sit on the person.
 """
 
 from __future__ import annotations
@@ -315,11 +316,55 @@ def smooth_silhouette(mask):  # noqa: ANN001, ANN202
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     solid = cv2.morphologyEx(solid, cv2.MORPH_OPEN, kernel)
     solid = cv2.morphologyEx(solid, cv2.MORPH_CLOSE, kernel)
+    return _feather_outline(_fill_outline(solid), height, width)
+
+
+def _fill_outline(solid):  # noqa: ANN001, ANN202
+    """Fill every hole inside the outer contour.
+
+    A hand lying across the shirt is inside the person. A hole that does
+    not open onto the room is filled. The outline against the room stays.
+    """
+    import numpy as np
+
+    cv2 = _cv2()
+    found = cv2.findContours(solid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = found[0] if len(found) == 2 else found[1]
+    filled = np.zeros(solid.shape, dtype=np.uint8)
+    if contours:
+        cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
+    return filled
+
+
+def _feather_outline(solid, height: int, width: int):  # noqa: ANN001, ANN202
+    """Fade only the outside rim. The sealed inside stays opaque."""
+    import numpy as np
+
+    cv2 = _cv2()
     dist = cv2.distanceTransform(solid, cv2.DIST_L2, 3)
     alpha = np.clip(dist / 2.2, 0.0, 1.0).astype(np.float32)
     if alpha.shape[0] != height or alpha.shape[1] != width:
         alpha = cv2.resize(alpha, (width, height), interpolation=cv2.INTER_LINEAR)
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+
+def seal_interior(mask):  # noqa: ANN001, ANN202
+    """Close holes the motion step opened inside the outline."""
+    import numpy as np
+
+    cv2 = _cv2()
+    values = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    height, width = values.shape[:2]
+    long_side = max(height, width, 1)
+    if long_side > 360:
+        scale = 360.0 / long_side
+        small_w = max(32, int(round(width * scale)))
+        small_h = max(32, int(round(height * scale)))
+        work = cv2.resize(values, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    else:
+        work = values
+    solid = (work >= 0.45).astype(np.uint8) * 255
+    return _feather_outline(_fill_outline(solid), height, width)
 
 
 def _boost_contrast(frame):  # noqa: ANN001, ANN202
@@ -366,10 +411,10 @@ def _motion_from(gray, previous_gray):  # noqa: ANN001, ANN202
 def shift_mask(previous, previous_gray, gray, previous_color=None, color=None):  # noqa: ANN001, ANN202
     """Move the previous matte onto this frame, then drop parts that no longer match.
 
-    The flow carries the cut with the person. A hand that has already moved
-    leaves a ghost wherever the flow fails, because the old silhouette is
-    still marked as a person. Comparing the color there with the current
-    picture removes that ghost: the window is not the blue sleeve anymore.
+    The flow carries the outline with the person. Inside that outline the
+    hand is not tracked on its own, so its motion cannot open a hole.
+    A leftover hand over the window is still dropped, because that color
+    is no longer the sleeve. The inside of the remaining outline is sealed.
     """
     import numpy as np
 
@@ -397,6 +442,14 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
         flow[..., 0] *= width / float(small_w)
         flow[..., 1] *= height / float(small_h)
     flow = np.clip(flow, -48.0, 48.0)
+    person = (previous >= 0.8).astype(np.uint8)
+    band = max(5, int(round(min(height, width) * 0.02)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band * 2 + 1, band * 2 + 1))
+    interior = cv2.erode(person, kernel)
+    if int(interior.max()) > 0:
+        body = cv2.GaussianBlur(flow, (0, 0), band * 2)
+        flow = flow.copy()
+        flow[interior.astype(bool)] = body[interior.astype(bool)]
     grid_x, grid_y = np.meshgrid(np.arange(width), np.arange(height))
     map_x = (grid_x + flow[..., 0]).astype(np.float32)
     map_y = (grid_y + flow[..., 1]).astype(np.float32)
@@ -408,22 +461,27 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
-    if previous_color is None or color is None:
-        return warped
-    if previous_color.shape[:2] != (height, width) or color.shape[:2] != (height, width):
-        return warped
-    sampled = cv2.remap(
-        previous_color,
-        map_x,
-        map_y,
-        cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
-    diff = np.mean(np.abs(sampled.astype(np.float32) - color.astype(np.float32)), axis=2)
-    # Light and a soft rim stay. A sleeve left over the bright window does not.
-    agree = np.clip((52.0 - diff) / 10.0, 0.0, 1.0).astype(np.float32)
-    return warped * agree
+    if (
+        previous_color is not None
+        and color is not None
+        and previous_color.shape[:2] == (height, width)
+        and color.shape[:2] == (height, width)
+    ):
+        sampled = cv2.remap(
+            previous_color,
+            map_x,
+            map_y,
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        diff = np.mean(
+            np.abs(sampled.astype(np.float32) - color.astype(np.float32)), axis=2
+        )
+        # Light and a soft rim stay. A sleeve left over the bright window does not.
+        agree = np.clip((52.0 - diff) / 10.0, 0.0, 1.0).astype(np.float32)
+        warped = warped * agree
+    return seal_interior(warped)
 
 
 def hold_mask(current, previous, dt: float, motion: float = 0.0):  # noqa: ANN001, ANN202
