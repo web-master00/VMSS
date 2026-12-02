@@ -887,7 +887,7 @@ class CameraFeed:
         self._read_fd: int | None = None
         self._write_fd: int | None = None
         self._closed = False
-        self._opened_size = size
+        self._opened_size = (0, 0)
 
     def start(self, device: str, size: tuple[int, int], effect: CameraEffect) -> tuple[int, tuple[int, int]]:
         if effect.needs_segmentation:
@@ -895,6 +895,7 @@ class CameraFeed:
             reset_segmenter()
             effect.validate()
         width, height = size
+        self._opened_size = (width, height)
         read_fd, write_fd = os.pipe()
         self._read_fd = read_fd
         self._write_fd = write_fd

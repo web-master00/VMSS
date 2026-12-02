@@ -12,6 +12,7 @@ import numpy as np
 from screen_recorder.background import (
     MODEL_PATH,
     SegmentationUnavailable,
+    CameraFeed,
     blend,
     ensure_segmenter,
     close_holes,
@@ -202,6 +203,10 @@ class BackgroundBlendTests(unittest.TestCase):
         hidden = privacy_frame(frame.shape, CameraEffect(background="color", background_color="#00ff00"))
         self.assertFalse(np.array_equal(hidden, frame))
         self.assertEqual(tuple(hidden[0, 0]), (0, 255, 0))
+
+    def test_the_camera_feed_can_be_created_before_a_size_is_known(self) -> None:
+        feed = CameraFeed()
+        self.assertEqual(feed._opened_size, (0, 0))
 
     def test_cpu_stays_available_when_no_gpu_provider_is_installed(self) -> None:
         chosen = select_providers(["CPUExecutionProvider"])
