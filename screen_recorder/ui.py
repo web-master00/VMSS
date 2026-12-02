@@ -116,6 +116,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._start_wait_attempts = 0
         self._indicator = RecordIndicator(on_click=self._on_indicator_click)
         self._camera_overlay = RecordingCameraOverlay()
+        self._closing_camera_window = False
         self._teleprompter = TeleprompterOverlay()
         self._countdown = CountdownOverlay(application=application)
         self._hotkey_bound = False
@@ -386,6 +387,15 @@ class MainWindow(Gtk.ApplicationWindow):
         )
 
         self._pending_start = dict(payload)
+        camera_only = not bool(payload.get("include_screen", True)) and bool(
+            payload.get("include_camera")
+        )
+        self._camera_only_take = camera_only
+        if camera_only:
+            self._camera_overlay.show_camera_window(
+                str(CAMERA_PREVIEW_PATH),
+                on_close=self._on_camera_window_closed,
+            )
         self._camera_preview_on = False
         self._camera_preview_device = None
         self._set_live_preview(False)
@@ -499,9 +509,16 @@ class MainWindow(Gtk.ApplicationWindow):
             payload.get("teleprompter_speed", 42),
         ):
             self._teleprompter.show(auto_scroll=False)
-        # Hide the app so the fullscreen 3-2-1 is visible (and not covering the desktop).
+        # Hide the app. A camera-only take keeps you in a normal window, with the
+        # countdown drawn on that picture. Screen recordings use the desktop countdown.
         self._set_main_window_visible(False)
-        self._countdown.run(on_finished=self._after_countdown)
+        if camera_only:
+            self._countdown.run(
+                on_finished=self._after_countdown,
+                on_number=self._camera_overlay.set_countdown,
+            )
+        else:
+            self._countdown.run(on_finished=self._after_countdown)
 
     def _start_teleprompter(self, payload: dict) -> None:
         """Show the script overlay without starting a recording."""
@@ -513,6 +530,25 @@ class MainWindow(Gtk.ApplicationWindow):
             self._js_status("Teleprompter started. Use × on it to close.")
         else:
             self._js_status("Paste or type a script before starting the teleprompter.")
+
+    def _on_camera_window_closed(self) -> None:
+        if self._closing_camera_window:
+            return
+        self._closing_camera_window = True
+        try:
+            if self._countdown.is_running:
+                self._countdown.cancel()
+                self._pending_start = None
+                self._teardown_pulse_mix()
+                self._camera_overlay.hide()
+                self._set_main_window_visible(True)
+                self._set_live_preview(True)
+                self._js_busy(None, "Recording cancelled.")
+                return
+            if self.app.recorder.is_recording:
+                self._stop_recording()
+        finally:
+            self._closing_camera_window = False
 
     def _set_main_window_visible(self, visible: bool) -> None:
         """Show/hide the UI without letting Gtk.Application quit (no windows left)."""
@@ -565,6 +601,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._pending_start is None:
             self._emit_log("warn", "Countdown ended with nothing pending — restoring preview")
             self._teardown_pulse_mix()
+            self._camera_overlay.hide()
             self._set_main_window_visible(True)
             self._set_live_preview(True)
             return
@@ -1025,6 +1062,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._emit_log("error", "Not enough free disk space to record.")
                 self._js_busy(None, "Not enough free disk space to record.")
                 self._close_wayland_capture()
+                self._camera_overlay.hide()
                 self._set_main_window_visible(True)
                 self._set_live_preview(True)
                 return
@@ -1189,6 +1227,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._close_wayland_capture()
             self._teardown_pulse_mix()
             self._js_busy(None, f"Could not start: {exc}")
+            self._camera_overlay.hide()
             self._set_main_window_visible(True)
             self._set_live_preview(True)
             return
@@ -1226,6 +1265,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.app.recorder.close_camera_feed()
             self._close_wayland_capture()
             self._teardown_pulse_mix()
+            self._camera_overlay.hide()
             self._set_main_window_visible(True)
             self._set_live_preview(True)
             return False
@@ -1245,17 +1285,17 @@ class MainWindow(Gtk.ApplicationWindow):
         self._indicator.show(started_at=datetime.now())
         if teleprompter_enabled:
             self._teleprompter.show()
-        if include_camera:
+        if include_camera and not include_screen:
+            self._camera_overlay.set_countdown(None)
+            self._camera_overlay.set_preview(str(RECORD_PREVIEW_PATH))
+        elif include_camera:
             self._camera_overlay.show(
                 str(RECORD_PREVIEW_PATH),
                 pip_width=320,
                 pip_height=240,
                 source_width=source_width,
-                crop_picture_in_picture=include_screen,
+                crop_picture_in_picture=True,
             )
-            if not include_screen:
-                self._indicator.lift()
-                self._teleprompter.lift()
         return False
 
     def _stop_recording(self) -> bool:

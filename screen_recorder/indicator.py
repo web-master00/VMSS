@@ -206,7 +206,8 @@ class RecordingCameraOverlay:
     """Live self-view while recording.
 
     With the screen in the take, this is a small tile in the bottom-right.
-    A camera-only take fills the screen with you.
+    A camera-only take is a normal window filled with you. It can be
+    minimized, and the countdown is drawn on the picture.
     """
 
     def __init__(self) -> None:
@@ -220,6 +221,8 @@ class RecordingCameraOverlay:
         self._source_width: int | None = None
         self._crop_picture_in_picture = True
         self._full_size: tuple[int, int] | None = None
+        self._count_label: Gtk.Label | None = None
+        self._on_close: Callable[[], None] | None = None
 
     def show(
         self,
@@ -239,11 +242,34 @@ class RecordingCameraOverlay:
             self._win = self._build()
         self._apply_layout()
         self._win.show_all()
-        if not self._crop_picture_in_picture:
-            self._win.fullscreen()
+        if self._count_label is not None and not self._count_label.get_text():
+            self._count_label.hide()
         if self._tick_id is None:
             self._tick_id = GLib.timeout_add(200, self._refresh)
         self._refresh()
+
+    def show_camera_window(self, preview_path: str, on_close: Callable[[], None] | None = None) -> None:
+        """Open a normal window filled with the camera. It stays out of the way of other apps."""
+        self._on_close = on_close
+        self.show(
+            preview_path,
+            crop_picture_in_picture=False,
+        )
+        assert self._win is not None
+        self._win.present()
+        self._win.maximize()
+
+    def set_preview(self, preview_path: str) -> None:
+        self._preview_path = preview_path
+
+    def set_countdown(self, text: str | None) -> None:
+        if self._count_label is None:
+            return
+        if text:
+            self._count_label.set_text(text)
+            self._count_label.show()
+        else:
+            self._count_label.hide()
 
     def hide(self) -> None:
         if self._tick_id is not None:
@@ -251,6 +277,7 @@ class RecordingCameraOverlay:
             self._tick_id = None
         if self._win is not None:
             self._win.unfullscreen()
+            self._win.unmaximize()
             self._win.hide()
 
     def destroy(self) -> None:
@@ -261,17 +288,19 @@ class RecordingCameraOverlay:
 
     def _build(self) -> Gtk.Window:
         win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        win.set_title("VMSS")
         win.set_decorated(False)
         win.set_keep_above(True)
         win.set_skip_taskbar_hint(True)
         win.set_skip_pager_hint(True)
         win.set_accept_focus(False)
         win.set_resizable(True)
-        win.set_default_size(242, 182)
+        win.set_default_size(1100, 680)
         win.set_app_paintable(True)
         win.set_tooltip_text("Drag to move your live camera view")
         win.set_events(win.get_events() | Gdk.EventMask.BUTTON_PRESS_MASK)
         win.connect("button-press-event", self._on_drag_start)
+        win.connect("delete-event", self._on_delete)
 
         css = b"""
         window.rec-camera-overlay {
@@ -294,6 +323,12 @@ class RecordingCameraOverlay:
           border-radius: 0;
           margin: 0;
         }
+        label.rec-camera-count {
+          color: white;
+          background: rgba(10, 6, 18, 0.45);
+          border-radius: 32px;
+          padding: 4px 28px;
+        }
         """
         provider = Gtk.CssProvider()
         provider.load_from_data(css)
@@ -305,12 +340,29 @@ class RecordingCameraOverlay:
 
         image = Gtk.Image()
         image.set_size_request(240, 180)
-        image.set_halign(Gtk.Align.CENTER)
-        image.set_valign(Gtk.Align.CENTER)
+        image.set_halign(Gtk.Align.FILL)
+        image.set_valign(Gtk.Align.FILL)
         image.get_style_context().add_class("rec-camera-image")
-        win.add(image)
+
+        count = Gtk.Label()
+        count.set_halign(Gtk.Align.CENTER)
+        count.set_valign(Gtk.Align.CENTER)
+        count.get_style_context().add_class("rec-camera-count")
+        count.override_font(Pango.FontDescription("Sans Bold 140"))
+        count.set_no_show_all(True)
+
+        overlay = Gtk.Overlay()
+        overlay.add(image)
+        overlay.add_overlay(count)
+        win.add(overlay)
         self._image = image
+        self._count_label = count
         return win
+
+    def _on_delete(self, _win: Gtk.Window, _event: Gdk.Event) -> bool:
+        if self._on_close is not None:
+            self._on_close()
+        return True
 
     @staticmethod
     def _on_drag_start(win: Gtk.Window, event: Gdk.EventButton) -> bool:
@@ -328,19 +380,36 @@ class RecordingCameraOverlay:
             style.remove_class("rec-camera-full")
             self._full_size = None
             self._win.unfullscreen()
+            self._win.unmaximize()
+            self._as_corner_tile()
             self._image.set_size_request(240, 180)
             self._win.set_tooltip_text("Drag to move your live camera view")
+            if self._count_label is not None:
+                self._count_label.hide()
             self._position()
             return
         style.add_class("rec-camera-full")
-        display = self._win.get_display()
-        monitor = display.get_primary_monitor() or display.get_monitor(0)
-        geo = monitor.get_geometry()
-        self._full_size = (geo.width, geo.height)
-        self._image.set_size_request(geo.width, geo.height)
-        self._win.set_tooltip_text("You fill the screen in this recording")
-        self._win.move(geo.x, geo.y)
-        self._win.resize(geo.width, geo.height)
+        self._as_normal_window()
+        self._image.set_size_request(-1, -1)
+        self._win.set_tooltip_text("Minimize or switch away whenever you need to")
+        self._win.set_default_size(1100, 680)
+
+    def _as_corner_tile(self) -> None:
+        assert self._win is not None
+        self._win.set_decorated(False)
+        self._win.set_keep_above(True)
+        self._win.set_skip_taskbar_hint(True)
+        self._win.set_skip_pager_hint(True)
+        self._win.set_accept_focus(False)
+
+    def _as_normal_window(self) -> None:
+        assert self._win is not None
+        self._win.set_decorated(True)
+        self._win.set_keep_above(False)
+        self._win.set_skip_taskbar_hint(False)
+        self._win.set_skip_pager_hint(False)
+        self._win.set_accept_focus(True)
+        self._win.set_title("VMSS")
 
     def _cover(self, pixbuf: GdkPixbuf.Pixbuf, width: int, height: int) -> GdkPixbuf.Pixbuf:
         scale = max(width / pixbuf.get_width(), height / pixbuf.get_height())
@@ -374,10 +443,12 @@ class RecordingCameraOverlay:
                 crop = pixbuf.new_subpixbuf(x, y, width, height)
             else:
                 crop = pixbuf
-            if self._full_size is not None:
-                scaled = self._cover(crop, self._full_size[0], self._full_size[1])
-            else:
+            if self._crop_picture_in_picture:
                 scaled = crop.scale_simple(240, 180, GdkPixbuf.InterpType.BILINEAR)
+            else:
+                width = max(1, self._win.get_allocated_width())
+                height = max(1, self._win.get_allocated_height())
+                scaled = self._cover(crop, width, height)
             if scaled is not None:
                 self._image.set_from_pixbuf(scaled)
         except (GLib.Error, OSError):

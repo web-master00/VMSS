@@ -15,8 +15,10 @@ from screen_recorder.background import (
     blend,
     ensure_segmenter,
     hold_mask,
+    matting_input_size,
     snap_mask_edges,
     solidify_mask,
+    tighten_matte,
 )
 from screen_recorder.effects import (
     CameraEffect,
@@ -152,6 +154,20 @@ class BackgroundBlendTests(unittest.TestCase):
         mask = np.ones((4, 4), dtype=np.float32)
         mixed = blend(frame, mask, CameraEffect(background="blur"))
         self.assertTrue(np.array_equal(mixed, frame))
+
+    def test_matting_size_stays_on_the_model_grid(self) -> None:
+        width, height = matting_input_size(1280, 720)
+        self.assertEqual(width % 32, 0)
+        self.assertEqual(height % 32, 0)
+        self.assertEqual(max(width, height), 320)
+
+    def test_the_body_becomes_opaque_and_hair_stays_soft(self) -> None:
+        mask = np.array([[0.02, 0.4], [0.9, 0.7]], dtype=np.float32)
+        tight = tighten_matte(mask)
+        self.assertEqual(float(tight[0, 0]), 0.0)
+        self.assertEqual(float(tight[1, 0]), 1.0)
+        self.assertAlmostEqual(float(tight[0, 1]), 0.4, places=5)
+        self.assertAlmostEqual(float(tight[1, 1]), 0.7, places=5)
 
     def test_a_hole_in_the_person_is_filled(self) -> None:
         mask = np.ones((32, 32), dtype=np.float32)

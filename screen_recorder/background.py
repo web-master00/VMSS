@@ -1,27 +1,35 @@
 """Replace the camera background, then hand the frames to FFmpeg.
 
-The segmentation graph is Google's MediaPipe selfie model (Apache-2.0),
-converted to a float32 frozen graph that OpenCV's DNN module can run.
-Pixels are RGB in the 0..1 range. The output is a 256x256 mask where
-higher values are the person.
+The sharp cut is MODNet (Apache-2.0), a portrait matting network. It
+returns a real alpha matte: the body is solid, and only hair and the
+outline stay soft. That is the same kind of cut video-call apps use.
+OpenCV on Ubuntu cannot run this network, so the first background
+effect downloads ONNX Runtime into the VMSS data folder.
 
-Each frame is only a guess, and a black top against a dark chair makes
-that guess flip. The mask is closed up, held across time (slow to let go
-while the picture is still, quick while the person moves), then snapped
-to the real edges of the frame.
+If that library is not available, the cut falls back to Google's
+MediaPipe selfie model (Apache-2.0). That mask is only a 256x256 guess,
+so it is closed up before use. Either mask is held across time (slow to
+let go while the picture is still, quick while the person moves), then
+snapped to the real edges of the frame.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
 from .effects import CameraEffect, preview_filter
+from .logs import log
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "selfie_segmentation.pb"
+MATTING_PATH = Path(__file__).resolve().parent / "models" / "modnet_webcam.onnx"
+_MATTING_LONG_SIDE = 320
+_RUNTIME_VERSION = "1.23.2"
+_RUNTIME_DIR = Path.home() / ".local" / "share" / "vmss" / "runtime"
 _OPENCV_HINT = (
     "Background effects need OpenCV. Install it with: sudo apt install python3-opencv"
 )
@@ -35,6 +43,8 @@ class _Segmenter:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._net = None
+        self._session = None
+        self._kind = ""
         self._image_key: tuple[str, int, int, int] | None = None
         self._image = None
         self._prev_mask = None
@@ -42,6 +52,7 @@ class _Segmenter:
         self._prev_time: float | None = None
 
     def ensure(self) -> None:
+        prepare_matting_runtime()
         with self._lock:
             self._load()
 
@@ -55,13 +66,18 @@ class _Segmenter:
         import numpy as np
 
         with self._lock:
-            net = self._load()
+            self._load()
             cv2 = _cv2()
-            boosted = _boost_contrast(frame)
-            blob = cv2.dnn.blobFromImage(boosted, 1.0 / 255.0, (256, 256), swapRB=True)
-            net.setInput(blob)
-            output = net.forward()
-            small = solidify_mask(np.array(output[0, 0], dtype=np.float32))
+            if self._session is not None:
+                small = tighten_matte(_matting_alpha(self._session, frame))
+            else:
+                boosted = _boost_contrast(frame)
+                blob = cv2.dnn.blobFromImage(
+                    boosted, 1.0 / 255.0, (256, 256), swapRB=True
+                )
+                self._net.setInput(blob)
+                output = self._net.forward()
+                small = solidify_mask(np.array(output[0, 0], dtype=np.float32))
             now = time.monotonic()
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             gray_small = cv2.resize(gray, (64, 36), interpolation=cv2.INTER_AREA)
@@ -87,6 +103,8 @@ class _Segmenter:
             self._prev_mask = held
             self._prev_gray = gray_small
             self._prev_time = now
+            if self._kind == "matting":
+                return snap_mask_edges(held, frame, radius=2, eps=0.004)
             return snap_mask_edges(held, frame)
 
     def background_for(self, frame, effect: CameraEffect):  # noqa: ANN001
@@ -122,9 +140,35 @@ class _Segmenter:
         self._image_key = key
         return self._image
 
-    def _load(self):  # noqa: ANN202
-        if self._net is not None:
-            return self._net
+    def _load(self) -> None:
+        if self._kind:
+            return
+        if MATTING_PATH.is_file():
+            runtime = _import_onnxruntime()
+            if runtime is not None:
+                try:
+                    options = runtime.SessionOptions()
+                    options.intra_op_num_threads = max(1, min(8, os.cpu_count() or 4))
+                    options.inter_op_num_threads = 1
+                    options.graph_optimization_level = (
+                        runtime.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    )
+                    self._session = runtime.InferenceSession(
+                        str(MATTING_PATH),
+                        options,
+                        providers=["CPUExecutionProvider"],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._session = None
+                    log(
+                        "warn",
+                        "The sharper background cut failed to start. Using the basic cut.",
+                        str(exc) or exc.__class__.__name__,
+                    )
+                else:
+                    self._kind = "matting"
+                    log("info", "Background cut is using portrait matting.")
+                    return
         cv2 = _cv2()
         if not MODEL_PATH.is_file():
             raise SegmentationUnavailable(
@@ -135,7 +179,12 @@ class _Segmenter:
         net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
         net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
         self._net = net
-        return net
+        self._kind = "selfie"
+        log(
+            "info",
+            "Background cut is using the basic person mask.",
+            "The sharper matting library was not available.",
+        )
 
 
 _SEGMENTER = _Segmenter()
@@ -147,6 +196,135 @@ def ensure_segmenter() -> None:
 
 def reset_segmenter() -> None:
     _SEGMENTER.reset()
+
+
+def _runtime_dir() -> Path:
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    return _RUNTIME_DIR / tag
+
+
+def _import_onnxruntime():  # noqa: ANN202
+    """Return ONNX Runtime from the system or from VMSS's own data folder."""
+    try:
+        import onnxruntime
+
+        return onnxruntime
+    except ImportError:
+        pass
+    folder = _runtime_dir()
+    if not (folder / "onnxruntime").is_dir():
+        return None
+    location = str(folder)
+    if location not in sys.path:
+        sys.path.insert(0, location)
+    try:
+        import onnxruntime
+    except ImportError:
+        return None
+    return onnxruntime
+
+
+def prepare_matting_runtime() -> None:
+    """Download the matting library once, when the model is installed and it is missing."""
+    if not MATTING_PATH.is_file() or _import_onnxruntime() is not None:
+        return
+    try:
+        _download_runtime()
+    except Exception as exc:  # noqa: BLE001
+        log(
+            "warn",
+            "The sharper background cut could not be set up. Using the basic cut.",
+            str(exc) or exc.__class__.__name__,
+        )
+
+
+def _download_runtime() -> None:
+    import json
+    import platform
+    import shutil
+    import urllib.request
+    import zipfile
+
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    machine = platform.machine()
+    index = f"https://pypi.org/pypi/onnxruntime/{_RUNTIME_VERSION}/json"
+    request = urllib.request.Request(index, headers={"User-Agent": "vmss"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.load(response)
+    choice = None
+    for item in payload.get("urls", []):
+        name = item.get("filename", "")
+        if (
+            name.endswith(".whl")
+            and f"-{tag}-" in name
+            and machine in name
+            and "manylinux" in name
+        ):
+            choice = item
+            break
+    if choice is None:
+        raise RuntimeError(
+            f"No matting library build for Python {tag} on {machine}."
+        )
+    folder = _runtime_dir()
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    wheel = folder / choice["filename"]
+    try:
+        download = urllib.request.Request(
+            choice["url"], headers={"User-Agent": "vmss"}
+        )
+        with urllib.request.urlopen(download, timeout=120) as response, wheel.open(
+            "wb"
+        ) as handle:
+            shutil.copyfileobj(response, handle)
+        with zipfile.ZipFile(wheel) as archive:
+            archive.extractall(folder)
+        wheel.unlink(missing_ok=True)
+        if _import_onnxruntime() is None:
+            raise RuntimeError("The matting library did not load after download.")
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def matting_input_size(width: int, height: int, long_side: int = _MATTING_LONG_SIDE) -> tuple[int, int]:
+    """Network size for a frame. Both sides stay multiples of 32, near `long_side`."""
+    scale = long_side / max(width, height, 1)
+    return _multiple_of_32(width * scale), _multiple_of_32(height * scale)
+
+
+def _multiple_of_32(value: float) -> int:
+    return max(32, int(round(value / 32.0)) * 32)
+
+
+def _matting_alpha(session, frame):  # noqa: ANN001, ANN202
+    """Run MODNet. The matte is 0..1 at the network size, person = high."""
+    import numpy as np
+
+    cv2 = _cv2()
+    height, width = frame.shape[:2]
+    net_w, net_h = matting_input_size(width, height)
+    resized = cv2.resize(frame, (net_w, net_h), interpolation=cv2.INTER_AREA)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32)
+    blob = np.transpose((rgb - 127.5) / 127.5, (2, 0, 1))[None]
+    alpha = session.run(None, {"input": blob})[0][0, 0]
+    return np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+
+def tighten_matte(mask):  # noqa: ANN001, ANN202
+    """Make the body opaque and the room empty, and leave the hair band soft.
+
+    A soft value on the jacket is what lets text and the old room show
+    through the person. Hair sits between the two cutoffs, so it stays soft.
+    """
+    import numpy as np
+
+    values = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    values[values >= 0.82] = 1.0
+    values[values <= 0.05] = 0.0
+    return values
 
 
 def _boost_contrast(frame):  # noqa: ANN001, ANN202
@@ -220,7 +398,7 @@ def _guided_filter(guide, src, radius: int, eps: float):  # noqa: ANN001, ANN202
     return mean_a * guide + mean_b
 
 
-def snap_mask_edges(mask, frame):  # noqa: ANN001, ANN202
+def snap_mask_edges(mask, frame, radius: int | None = None, eps: float | None = None):  # noqa: ANN001, ANN202
     """Move the soft mask onto the real edges in the camera frame."""
     import numpy as np
 
@@ -231,16 +409,20 @@ def snap_mask_edges(mask, frame):  # noqa: ANN001, ANN202
     if src.shape[:2] != (height, width):
         src = cv2.resize(src, (width, height), interpolation=cv2.INTER_LINEAR)
     long_side = max(height, width)
+    if radius is None:
+        radius = 6 if long_side > 720 else 8
+    if eps is None:
+        eps = 0.01 if long_side > 720 else 0.008
     if long_side > 720:
         scale = 720.0 / long_side
         small_w = max(1, int(round(width * scale)))
         small_h = max(1, int(round(height * scale)))
         guide_s = cv2.resize(guide, (small_w, small_h), interpolation=cv2.INTER_AREA)
         src_s = cv2.resize(src, (small_w, small_h), interpolation=cv2.INTER_AREA)
-        filtered = _guided_filter(guide_s, src_s, 6, 0.01)
+        filtered = _guided_filter(guide_s, src_s, radius, eps)
         filtered = cv2.resize(filtered, (width, height), interpolation=cv2.INTER_LINEAR)
     else:
-        filtered = _guided_filter(guide, src, 8, 0.008)
+        filtered = _guided_filter(guide, src, radius, eps)
     return np.clip(filtered, 0.0, 1.0).astype(np.float32)
 
 
@@ -393,21 +575,55 @@ class CameraFeed:
                 self._error = f"Could not open camera {device} for the background effect."
                 return
             self._ready.set()
-            while not self._stop.is_set():
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    time.sleep(0.02)
-                    continue
-                if frame.shape[1] != width or frame.shape[0] != height:
-                    frame = cv2.resize(frame, (width, height))
-                try:
-                    painted = composite_frame(frame, effect)
-                except SegmentationUnavailable:
-                    painted = frame
-                if painted.shape[1] != width or painted.shape[0] != height:
-                    painted = cv2.resize(painted, (width, height))
-                if not self._write_all(np_bytes(painted)):
-                    break
+            # The matte takes longer than one camera frame. A second thread
+            # keeps computing it while this loop writes every camera frame
+            # with the newest finished matte, so the recording stays smooth.
+            shared: dict = {"frame": None, "mask": None}
+            shared_lock = threading.Lock()
+
+            def _follow_camera() -> None:
+                while not self._stop.is_set():
+                    with shared_lock:
+                        current = shared["frame"]
+                        shared["frame"] = None
+                    if current is None:
+                        time.sleep(0.005)
+                        continue
+                    try:
+                        matte = _SEGMENTER.mask(current)
+                    except SegmentationUnavailable:
+                        continue
+                    with shared_lock:
+                        shared["mask"] = matte
+
+            follower = threading.Thread(
+                target=_follow_camera, name="vmss-camera-matte", daemon=True
+            )
+            follower.start()
+            try:
+                while not self._stop.is_set():
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        time.sleep(0.02)
+                        continue
+                    if frame.shape[1] != width or frame.shape[0] != height:
+                        frame = cv2.resize(frame, (width, height))
+                    with shared_lock:
+                        shared["frame"] = frame.copy()
+                        matte = shared["mask"]
+                    if matte is None or matte.shape[:2] != frame.shape[:2]:
+                        continue
+                    try:
+                        painted = blend(frame, matte, effect)
+                    except SegmentationUnavailable:
+                        painted = frame
+                    if painted.shape[1] != width or painted.shape[0] != height:
+                        painted = cv2.resize(painted, (width, height))
+                    if not self._write_all(np_bytes(painted)):
+                        break
+            finally:
+                self._stop.set()
+                follower.join(timeout=2.0)
         except SegmentationUnavailable as exc:
             self._error = str(exc)
         except Exception as exc:  # noqa: BLE001

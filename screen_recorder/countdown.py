@@ -21,6 +21,7 @@ class CountdownOverlay:
         self._tick_id: int | None = None
         self._remaining = 0
         self._on_finished: Callable[[], None] | None = None
+        self._on_number: Callable[[str | None], None] | None = None
         self._running = False
         self._geo: Gdk.Rectangle | None = None
 
@@ -28,20 +29,28 @@ class CountdownOverlay:
     def is_running(self) -> bool:
         return self._running
 
-    def run(self, on_finished: Callable[[], None], *, seconds: int = 3) -> None:
+    def run(
+        self,
+        on_finished: Callable[[], None],
+        *,
+        seconds: int = 3,
+        on_number: Callable[[str | None], None] | None = None,
+    ) -> None:
         if self._running:
             return
         self._running = True
         self._on_finished = on_finished
+        self._on_number = on_number
         self._remaining = max(1, int(seconds))
-        if self._win is None:
-            self._win = self._build()
         self._apply_number(str(self._remaining))
-        self._position_fullscreen()
-        self._win.show_all()
-        self._win.set_opacity(1.0)
-        # After widgets have real sizes, pin the number to the geometric center.
-        GLib.idle_add(self._center_glass)
+        if on_number is None:
+            if self._win is None:
+                self._win = self._build()
+            self._position_fullscreen()
+            self._win.show_all()
+            self._win.set_opacity(1.0)
+            # After widgets have real sizes, pin the number to the geometric center.
+            GLib.idle_add(self._center_glass)
         if self._tick_id is not None:
             GLib.source_remove(self._tick_id)
         self._tick_id = GLib.timeout_add(1000, self._on_tick)
@@ -130,6 +139,8 @@ class CountdownOverlay:
         return win
 
     def _apply_number(self, text: str) -> None:
+        if self._on_number is not None:
+            self._on_number(text)
         if self._label is not None:
             self._label.set_text(text)
         # Digit width changes (3 vs 1 vs ●) — re-center after text update.
@@ -189,6 +200,9 @@ class CountdownOverlay:
         if self._tick_id is not None:
             GLib.source_remove(self._tick_id)
             self._tick_id = None
+        if self._on_number is not None:
+            self._on_number(None)
+            self._on_number = None
         if self._win is not None:
             self._win.hide()
         self._running = False
