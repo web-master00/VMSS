@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from screen_recorder.devices import capture_backend, session_type
+from screen_recorder.devices import capture_backend, mjpeg_mode_from_listing, session_type
 from screen_recorder.recorder import RecordConfig, Recorder
 
 
@@ -56,8 +56,10 @@ class CaptureBackendTests(unittest.TestCase):
         self.assertIn("x11grab", command)
         self.assertIn(":99", command)
         self.assertNotIn("pipe:0", command)
+        self.assertIn("23", command)
+        self.assertIn("zerolatency", command)
 
-    def test_camera_only_fills_the_screen_frame(self) -> None:
+    def test_camera_only_keeps_the_camera_frame(self) -> None:
         config = RecordConfig(
             output_dir=Path("/tmp"),
             include_screen=False,
@@ -66,12 +68,33 @@ class CaptureBackendTests(unittest.TestCase):
             include_system=False,
             camera_device="/dev/video0",
         )
-        with patch("screen_recorder.recorder.screen_size", return_value=(1920, 1080)):
+        with (
+            patch("screen_recorder.recorder.screen_size", return_value=(1920, 1080)),
+            patch("screen_recorder.devices.best_mjpeg_mode", return_value=(1920, 1080)),
+        ):
             command = Recorder()._build_command("ffmpeg", config, Path("/tmp/out.mp4"))
         graph = command[command.index("-filter_complex") + 1]
         self.assertNotIn("overlay=", graph)
-        self.assertIn("scale=1920:1080:force_original_aspect_ratio=increase", graph)
-        self.assertIn("crop=1920:1080[vout]", graph)
+        self.assertNotIn("force_original_aspect_ratio=increase", graph)
+        self.assertIn("1920x1080", command)
+        self.assertIn("18", command)
+        self.assertNotIn("zerolatency", command)
+
+    def test_the_sharpest_30fps_mjpeg_mode_is_chosen(self) -> None:
+        listing = """
+        [0]: 'YUYV' (YUYV 4:2:2)
+                Size: Discrete 1920x1080
+                        Interval: Discrete 0.033s (30.000 fps)
+        [1]: 'MJPG' (Motion-JPEG, compressed)
+                Size: Discrete 1280x720
+                        Interval: Discrete 0.033s (30.000 fps)
+                Size: Discrete 1920x1080
+                        Interval: Discrete 0.067s (15.000 fps)
+                        Interval: Discrete 0.033s (30.000 fps)
+                Size: Discrete 3840x2160
+                        Interval: Discrete 0.033s (30.000 fps)
+        """
+        self.assertEqual(mjpeg_mode_from_listing(listing), (1920, 1080))
 
 
 if __name__ == "__main__":

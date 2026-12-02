@@ -143,6 +143,61 @@ def _v4l2_name(device: str) -> str | None:
     return None
 
 
+def best_mjpeg_mode(device: str | None) -> tuple[int, int] | None:
+    """Largest 30 fps MJPEG mode at or below 1920x1080.
+
+    A webcam tester shows this mode directly. Asking below it, then stretching
+    the frame up to the screen, is what makes the saved recording look soft.
+    """
+    if not device:
+        return None
+    try:
+        listing = subprocess.check_output(
+            ["v4l2-ctl", "--device", device, "--list-formats-ext"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return None
+    return mjpeg_mode_from_listing(listing)
+
+
+def mjpeg_mode_from_listing(listing: str) -> tuple[int, int] | None:
+    """Pick the sharpest 30 fps MJPEG size from `v4l2-ctl --list-formats-ext` text."""
+    best: tuple[int, int] | None = None
+    best_area = 0
+    mjpg = False
+    size: tuple[int, int] | None = None
+    for line in listing.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and "'" in stripped:
+            mjpg = "MJPG" in stripped or "Motion-JPEG" in stripped
+            size = None
+            continue
+        if not mjpg:
+            continue
+        if "Size" in stripped:
+            match = re.search(r"(\d+)x(\d+)", stripped)
+            size = (int(match.group(1)), int(match.group(2))) if match else None
+            continue
+        if size is None or "fps" not in stripped:
+            continue
+        match = re.search(r"\(([\d.]+)\s*fps\)", stripped)
+        if match is None or abs(float(match.group(1)) - 30.0) >= 1.0:
+            continue
+        width, height = size
+        if width > 1920 or height > 1080:
+            continue
+        width -= width % 2
+        height -= height % 2
+        area = width * height
+        if width >= 640 and height >= 360 and area > best_area:
+            best = (width, height)
+            best_area = area
+    return best
+
+
 def _is_capture_device(device: str) -> bool:
     """True only for real streaming capture nodes (skip UVC metadata nodes)."""
     try:

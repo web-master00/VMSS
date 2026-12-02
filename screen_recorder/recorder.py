@@ -131,7 +131,7 @@ class Recorder:
             try:
                 fd, feed_size = feed.start(
                     config.camera_device,
-                    camera_capture_size(config.include_screen),
+                    camera_capture_size(config.include_screen, config.camera_device),
                     config.effect,
                 )
             except Exception:
@@ -149,10 +149,11 @@ class Recorder:
             raise
         summary = self._summarize_command(cmd, config)
         summary["timeline"] = self._timeline_plan(config)
+        encode = "x264 crf=23 veryfast zerolatency" if config.include_screen else "x264 crf=18 veryfast"
         summary["capture_profile"] = (
             "bounded queues audio=64/video=256 · fflags=nobuffer · "
             "pulse probe=32B/0s fragment=4096B · "
-            "v4l2 probe=1MB/0.5s · x264 tune=zerolatency"
+            f"v4l2 probe=1MB/0.5s · {encode}"
         )
         summary["audio_lead_ms"] = str(config.audio_advance_ms)
         direction = "advance" if config.audio_advance_ms >= 0 else "delay"
@@ -518,13 +519,23 @@ class Recorder:
             if not audio_dev:
                 raise RuntimeError("No audio device selected")
 
-        width, height = (
-            (config.screen_width, config.screen_height)
-            if config.screen_backend == "rawvideo"
-            and config.screen_width is not None
-            and config.screen_height is not None
-            else screen_size()
-        )
+        camera_size = None
+        if config.include_camera:
+            camera_size = config.camera_feed_size or camera_capture_size(
+                config.include_screen, config.camera_device
+            )
+        if config.include_screen:
+            width, height = (
+                (config.screen_width, config.screen_height)
+                if config.screen_backend == "rawvideo"
+                and config.screen_width is not None
+                and config.screen_height is not None
+                else screen_size()
+            )
+        elif camera_size is not None:
+            width, height = camera_size
+        else:
+            width, height = screen_size()
         fps = config.fps
         cmd: list[str] = [
             ffmpeg,
@@ -621,9 +632,11 @@ class Recorder:
             idx += 1
 
         if config.include_camera:
-            # Full-frame cam-only uses 1280x720; PiP uses 640x360. This cam's MJPEG
-            # modes are 30 fps only — requesting 25 made probe hang on "pixel format none".
-            cam_cap_w, cam_cap_h = camera_capture_size(config.include_screen)
+            # Camera-only keeps the camera's own 30 fps size. A screen recording
+            # uses a small picture-in-picture. Requesting 25 fps made the probe hang.
+            cam_cap_w, cam_cap_h = camera_size or camera_capture_size(
+                config.include_screen, config.camera_device
+            )
             cmd += [
                 "-thread_queue_size",
                 video_queue,
@@ -698,10 +711,15 @@ class Recorder:
             )
         elif camera_i is not None:
             filters.append(camera_filter(config.effect, camera_i, fps, "camfull", pip=None))
-            filters.append(
-                f"[camfull]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height}[{video_label}]"
-            )
+            # The saved camera recording stays at the captured size. Scaling it
+            # up to the monitor is what softened the picture.
+            if camera_size == (width, height):
+                filters.append(f"[camfull]format=yuv420p[{video_label}]")
+            else:
+                filters.append(
+                    f"[camfull]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                    f"crop={width}:{height}[{video_label}]"
+                )
         else:
             assert screen_i is not None
             filters.append(
@@ -749,20 +767,21 @@ class Recorder:
         if audio_map:
             cmd += ["-map", audio_map]
 
+        # Screen capture stays fast and small. A camera-only file is the picture
+        # people watch, so it keeps more detail and is allowed normal frames.
+        if config.include_screen:
+            video_codec = ["-preset", "veryfast", "-tune", "zerolatency", "-crf", "23"]
+        else:
+            video_codec = ["-preset", "veryfast", "-crf", "18"]
         cmd += [
             # Shared t=0 for all streams (preserves relative A/V + PiP timing).
             "-avoid_negative_ts",
             "make_zero",
             "-c:v",
             "libx264",
-            "-preset",
-            "veryfast",
-            "-tune",
-            "zerolatency",
+            *video_codec,
             "-pix_fmt",
             "yuv420p",
-            "-crf",
-            "23",
             # No -r here — it regenerates video timestamps and breaks lip-sync.
         ]
         if audio_map:

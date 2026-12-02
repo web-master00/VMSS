@@ -12,7 +12,8 @@ so it is closed up before use. Stray hairs are folded into one outline
 of the head and body. The inside of that outline stays solid, including
 where a hand crosses the body. Only the rim against the room fades.
 While the next matte is computing, the last one is shifted onto the
-current frame so the room does not sit on the person.
+current frame so the room does not sit on the person. A new model cut
+eases into that outline; only a real move replaces it at once.
 """
 
 from __future__ import annotations
@@ -348,23 +349,39 @@ def _feather_outline(solid, height: int, width: int):  # noqa: ANN001, ANN202
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
-def seal_interior(mask):  # noqa: ANN001, ANN202
-    """Close holes the motion step opened inside the outline."""
+def close_holes(mask):  # noqa: ANN001, ANN202
+    """Fill enclosed holes and leave the soft rim where it is.
+
+    Rebuilding the outline on every frame is what makes the edge swim.
+    Only a hole inside the person is closed.
+    """
     import numpy as np
 
-    cv2 = _cv2()
     values = np.clip(mask, 0.0, 1.0).astype(np.float32)
-    height, width = values.shape[:2]
-    long_side = max(height, width, 1)
-    if long_side > 360:
-        scale = 360.0 / long_side
-        small_w = max(32, int(round(width * scale)))
-        small_h = max(32, int(round(height * scale)))
-        work = cv2.resize(values, (small_w, small_h), interpolation=cv2.INTER_AREA)
-    else:
-        work = values
-    solid = (work >= 0.45).astype(np.uint8) * 255
-    return _feather_outline(_fill_outline(solid), height, width)
+    solid = (values >= 0.55).astype(np.uint8) * 255
+    if int(solid.max()) == 0:
+        return values
+    filled = _fill_outline(solid.copy())
+    holes = (filled == 255) & (solid == 0)
+    if not holes.any():
+        return values
+    values = values.copy()
+    values[holes] = 1.0
+    return values
+
+
+def ease_outline(flowed, fresh, weight: float = 0.35):  # noqa: ANN001, ANN202
+    """Ease a small rim change. A real move takes the new cut immediately."""
+    import numpy as np
+
+    fresh_values = np.clip(fresh, 0.0, 1.0).astype(np.float32)
+    if flowed is None or getattr(flowed, "shape", None) != fresh_values.shape:
+        return close_holes(fresh_values)
+    flowed_values = np.clip(flowed, 0.0, 1.0).astype(np.float32)
+    delta = np.abs(fresh_values - flowed_values)
+    eased = flowed_values * (1.0 - weight) + fresh_values * weight
+    mixed = np.where(delta >= 0.45, fresh_values, eased).astype(np.float32)
+    return close_holes(mixed)
 
 
 def _boost_contrast(frame):  # noqa: ANN001, ANN202
@@ -414,7 +431,8 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
     The flow carries the outline with the person. Inside that outline the
     hand is not tracked on its own, so its motion cannot open a hole.
     A leftover hand over the window is still dropped, because that color
-    is no longer the sleeve. The inside of the remaining outline is sealed.
+    is no longer the sleeve. Holes inside the outline are closed without
+    redrawing the rim.
     """
     import numpy as np
 
@@ -481,7 +499,7 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
         # Light and a soft rim stay. A sleeve left over the bright window does not.
         agree = np.clip((52.0 - diff) / 10.0, 0.0, 1.0).astype(np.float32)
         warped = warped * agree
-    return seal_interior(warped)
+    return close_holes(warped)
 
 
 def hold_mask(current, previous, dt: float, motion: float = 0.0):  # noqa: ANN001, ANN202
@@ -708,6 +726,19 @@ class CameraFeed:
                     except SegmentationUnavailable:
                         continue
                     gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
+                    with shared_lock:
+                        previous = shared["mask"]
+                        prev_gray = shared["gray"]
+                        prev_base = shared["base"]
+                    if previous is not None and prev_gray is not None and prev_base is not None:
+                        flowed = shift_mask(
+                            previous,
+                            prev_gray,
+                            gray,
+                            previous_color=prev_base,
+                            color=current,
+                        )
+                        matte = ease_outline(flowed, matte)
                     with shared_lock:
                         shared["mask"] = matte
                         shared["gray"] = gray

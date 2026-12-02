@@ -14,6 +14,8 @@ from screen_recorder.background import (
     SegmentationUnavailable,
     blend,
     ensure_segmenter,
+    close_holes,
+    ease_outline,
     hold_mask,
     matting_input_size,
     shift_mask,
@@ -199,6 +201,30 @@ class BackgroundBlendTests(unittest.TestCase):
         smooth = smooth_silhouette(mask)
         self.assertLess(float(smooth[30, 20]), 0.2)
         self.assertGreater(float(smooth[10, 50]), 0.95)
+
+    def test_a_hole_closes_without_moving_the_rim(self) -> None:
+        mask = np.zeros((40, 40), dtype=np.float32)
+        mask[6:34, 6:34] = 1.0
+        mask[5, 6:34] = 0.4
+        mask[18:22, 18:22] = 0.0
+        closed = close_holes(mask)
+        self.assertGreater(float(closed[20, 20]), 0.95)
+        self.assertAlmostEqual(float(closed[5, 20]), 0.4, places=4)
+
+    def test_a_small_rim_change_is_eased(self) -> None:
+        flowed = np.full((8, 8), 0.40, dtype=np.float32)
+        fresh = np.full((8, 8), 0.55, dtype=np.float32)
+        mixed = ease_outline(flowed, fresh)
+        self.assertAlmostEqual(float(mixed[0, 0]), 0.4525, places=3)
+
+    def test_a_real_move_takes_the_new_cut(self) -> None:
+        flowed = np.zeros((8, 8), dtype=np.float32)
+        flowed[:, :4] = 1.0
+        fresh = np.zeros((8, 8), dtype=np.float32)
+        fresh[:, 4:] = 1.0
+        mixed = ease_outline(flowed, fresh)
+        self.assertGreater(float(mixed[0, 6]), 0.9)
+        self.assertLess(float(mixed[0, 1]), 0.1)
 
     def test_a_hole_in_the_person_is_filled(self) -> None:
         mask = np.ones((32, 32), dtype=np.float32)

@@ -24,6 +24,7 @@ from .update import relaunch_installed_app, update_from_github
 from .countdown import CountdownOverlay
 from .effects import (
     CameraEffect,
+    camera_capture_size,
     load_saved_look,
     remember_background_image,
     save_look,
@@ -1184,12 +1185,15 @@ class MainWindow(Gtk.ApplicationWindow):
                     else "disabled"
                 ),
             )
+            cap = config.camera_feed_size or camera_capture_size(
+                config.include_screen, config.camera_device
+            )
             self._emit_log(
                 "info",
                 "Camera capture will open",
                 (
                     f"v4l2 device={config.camera_device} wallclock=yes "
-                    f"cap={'1280x720' if not config.include_screen else '640x360'} "
+                    f"cap={cap[0]}x{cap[1]} "
                     f"@30fps mjpeg · filter_fps={config.fps} "
                     f"pip={config.camera_width}x{config.camera_height}"
                     if config.include_camera

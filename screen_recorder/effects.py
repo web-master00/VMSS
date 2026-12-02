@@ -14,13 +14,19 @@ LOOK_PATH = Path.home() / ".local" / "share" / "vmss" / "camera-look.json"
 BACKGROUND_DIR = Path.home() / ".local" / "share" / "vmss" / "backgrounds"
 
 
-def camera_capture_size(include_screen: bool) -> tuple[int, int]:
-    """Native camera size before the picture-in-picture scale.
+def camera_capture_size(include_screen: bool, device: str | None = None) -> tuple[int, int]:
+    """Camera size before a picture-in-picture scale.
 
-    These cameras only expose 30 fps MJPEG modes. Asking for 25 fps makes
-    FFmpeg's probe hang, so the capture size stays on a known 30 fps mode.
+    Screen recordings keep a small 640x360 camera. A camera-only recording
+    uses the camera's sharpest 30 fps MJPEG mode, and the file keeps that
+    size instead of being stretched to the monitor. The probe stays at 30 fps
+    because these cameras reject other rates.
     """
-    return (640, 360) if include_screen else (1280, 720)
+    if include_screen:
+        return (640, 360)
+    from .devices import best_mjpeg_mode
+
+    return best_mjpeg_mode(device) or (1280, 720)
 
 
 def _flag(payload: dict, key: str) -> bool:
