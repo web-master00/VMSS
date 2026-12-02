@@ -20,7 +20,10 @@ from screen_recorder.background import (
     matting_input_size,
     shift_mask,
     fit_matte,
+    privacy_frame,
+    select_providers,
     snap_mask_edges,
+    stabilize_matte,
     smooth_silhouette,
     solidify_mask,
 )
@@ -173,10 +176,39 @@ class BackgroundBlendTests(unittest.TestCase):
         alpha[:, 20:] = 0.95
         alpha[:, 12:20] = 0.4
         fitted = fit_matte(alpha, frame)
-        self.assertGreater(float(fitted[:, 24].mean()), 0.95)
-        self.assertLess(float(fitted[:, 2].mean()), 0.08)
-        self.assertGreater(float(fitted[:, 15].mean()), 0.15)
+        self.assertGreater(float(fitted[:, 24].mean()), 0.85)
+        self.assertLess(float(fitted[:, 2].mean()), 0.12)
+        self.assertGreater(float(fitted[:, 15].mean()), 0.1)
         self.assertLess(float(fitted[:, 15].mean()), 0.9)
+
+    def test_a_moved_hand_is_not_kept_from_the_previous_matte(self) -> None:
+        previous = np.zeros((8, 40), dtype=np.float32)
+        previous[:, :12] = 1.0
+        current = np.zeros((8, 40), dtype=np.float32)
+        current[:, 24:] = 1.0
+        mixed = stabilize_matte(current, previous)
+        self.assertLess(float(mixed[:, 4].mean()), 0.05)
+        self.assertGreater(float(mixed[:, 30].mean()), 0.9)
+
+    def test_a_still_soft_edge_is_eased(self) -> None:
+        previous = np.full((4, 4), 0.45, dtype=np.float32)
+        current = np.full((4, 4), 0.55, dtype=np.float32)
+        mixed = stabilize_matte(current, previous)
+        self.assertGreater(float(mixed[0, 0]), 0.45)
+        self.assertLess(float(mixed[0, 0]), 0.55)
+
+    def test_a_failed_cut_does_not_show_the_camera(self) -> None:
+        frame = np.full((6, 8, 3), 200, dtype=np.uint8)
+        hidden = privacy_frame(frame.shape, CameraEffect(background="color", background_color="#00ff00"))
+        self.assertFalse(np.array_equal(hidden, frame))
+        self.assertEqual(tuple(hidden[0, 0]), (0, 255, 0))
+
+    def test_cpu_stays_available_when_no_gpu_provider_is_installed(self) -> None:
+        chosen = select_providers(["CPUExecutionProvider"])
+        self.assertEqual(chosen, ["CPUExecutionProvider"])
+        chosen = select_providers(["CUDAExecutionProvider", "CPUExecutionProvider"])
+        self.assertEqual(chosen[0], "CUDAExecutionProvider")
+        self.assertIn("CPUExecutionProvider", chosen)
 
     def test_matting_size_stays_on_the_model_grid(self) -> None:
         width, height = matting_input_size(1280, 720)

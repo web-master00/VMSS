@@ -7,15 +7,16 @@ OpenCV on Ubuntu cannot run this network, so the first background
 effect downloads ONNX Runtime into the VMSS data folder.
 
 If that library is not available, the cut falls back to Google's
-MediaPipe selfie model (Apache-2.0). Either score stays soft. A guided
-filter fits the edge to the full-size frame, the solid body stays the
-camera pixel, and hair stays a partial weight. Each new matte replaces
-the previous one. The old cut is not slid forward.
+MediaPipe selfie model (Apache-2.0). A frame is composited only with the
+matte computed from that same frame. Hair keeps a partial weight. The
+old room color is removed from those partial pixels before the new
+background is painted. A still edge is eased; a real move is not.
 """
 
 from __future__ import annotations
 
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -27,7 +28,20 @@ from .logs import log
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "selfie_segmentation.pb"
 MATTING_PATH = Path(__file__).resolve().parent / "models" / "modnet_webcam.onnx"
+# Measured on this CPU with the webcam ONNX model: 320x192 ≈ 46 ms,
+# 384x224 ≈ 72 ms, 448x256 ≈ 111 ms. 320 is the largest size that still
+# leaves room for the edge fit inside a camera frame interval.
 _MATTING_LONG_SIDE = 320
+_PROVIDER_ORDER = (
+    "TensorrtExecutionProvider",
+    "CUDAExecutionProvider",
+    "OpenVINOExecutionProvider",
+    "DmlExecutionProvider",
+    "MIGraphXExecutionProvider",
+    "ROCMExecutionProvider",
+    "CoreMLExecutionProvider",
+    "CPUExecutionProvider",
+)
 _RUNTIME_VERSION = "1.23.2"
 _RUNTIME_DIR = Path.home() / ".local" / "share" / "vmss" / "runtime"
 _OPENCV_HINT = (
@@ -47,6 +61,8 @@ class _Segmenter:
         self._kind = ""
         self._image_key: tuple[str, int, int, int] | None = None
         self._image = None
+        self._color_key: tuple | None = None
+        self._color_image = None
         self._prev_mask = None
         self._prev_gray = None
         self._prev_time: float | None = None
@@ -92,8 +108,13 @@ class _Segmenter:
         if effect.background == "color":
             import numpy as np
 
-            canvas = np.empty_like(frame)
+            key = (height, width, effect.bgr())
+            if key == self._color_key and self._color_image is not None:
+                return self._color_image
+            canvas = np.empty((height, width, 3), dtype=np.uint8)
             canvas[:] = effect.bgr()
+            self._color_image = canvas
+            self._color_key = key
             return canvas
         image = self._cover_image(effect, width, height)
         if image is None:
@@ -122,28 +143,46 @@ class _Segmenter:
         if MATTING_PATH.is_file():
             runtime = _import_onnxruntime()
             if runtime is not None:
+                cpus = os.cpu_count() or 4
+                intra = 2 if cpus <= 4 else 4
+                os.environ.setdefault("OMP_NUM_THREADS", str(intra))
+                providers = select_providers(runtime.get_available_providers())
                 try:
-                    options = runtime.SessionOptions()
-                    options.intra_op_num_threads = max(1, min(8, os.cpu_count() or 4))
-                    options.inter_op_num_threads = 1
-                    options.graph_optimization_level = (
-                        runtime.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    )
-                    self._session = runtime.InferenceSession(
-                        str(MATTING_PATH),
-                        options,
-                        providers=["CPUExecutionProvider"],
-                    )
+                    self._session = _open_session(runtime, providers, intra)
                 except Exception as exc:  # noqa: BLE001
-                    self._session = None
-                    log(
-                        "warn",
-                        "The sharper background cut failed to start. Using the basic cut.",
-                        str(exc) or exc.__class__.__name__,
-                    )
-                else:
+                    if providers != ["CPUExecutionProvider"]:
+                        log(
+                            "warn",
+                            "Hardware matting failed. Using the CPU.",
+                            str(exc) or exc.__class__.__name__,
+                        )
+                        try:
+                            self._session = _open_session(
+                                runtime, ["CPUExecutionProvider"], intra
+                            )
+                        except Exception as cpu_exc:  # noqa: BLE001
+                            self._session = None
+                            log(
+                                "warn",
+                                "The sharper background cut failed to start. Using the basic cut.",
+                                str(cpu_exc) or cpu_exc.__class__.__name__,
+                            )
+                    else:
+                        self._session = None
+                        log(
+                            "warn",
+                            "The sharper background cut failed to start. Using the basic cut.",
+                            str(exc) or exc.__class__.__name__,
+                        )
+                if self._session is not None:
+                    active = list(self._session.get_providers())
                     self._kind = "matting"
-                    log("info", "Background cut is using portrait matting.")
+                    _warm_matting_session(self._session)
+                    log(
+                        "info",
+                        "Background cut is using portrait matting.",
+                        f"provider={active[0] if active else 'unknown'} threads={intra}",
+                    )
                     return
         cv2 = _cv2()
         if not MODEL_PATH.is_file():
@@ -172,6 +211,34 @@ def ensure_segmenter() -> None:
 
 def reset_segmenter() -> None:
     _SEGMENTER.reset()
+
+
+def select_providers(available: list[str]) -> list[str]:
+    """Providers that are installed, fastest first, with CPU always last."""
+    chosen = [name for name in _PROVIDER_ORDER if name in available]
+    if "CPUExecutionProvider" not in chosen:
+        chosen.append("CPUExecutionProvider")
+    return chosen
+
+
+def _open_session(runtime, providers: list[str], intra: int):  # noqa: ANN001, ANN202
+    options = runtime.SessionOptions()
+    options.intra_op_num_threads = intra
+    options.inter_op_num_threads = 1
+    options.graph_optimization_level = runtime.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return runtime.InferenceSession(
+        str(MATTING_PATH),
+        options,
+        providers=providers,
+    )
+
+
+def _warm_matting_session(session) -> None:  # noqa: ANN001
+    import numpy as np
+
+    width, height = matting_input_size(640, 360)
+    blob = np.zeros((1, 3, height, width), dtype=np.float32)
+    session.run(None, {"input": blob})
 
 
 def _runtime_dir() -> Path:
@@ -242,11 +309,16 @@ def _download_runtime() -> None:
         raise RuntimeError(
             f"No matting library build for Python {tag} on {machine}."
         )
+    import hashlib
+
+    expected = (choice.get("digests") or {}).get("sha256")
+    if not expected:
+        raise RuntimeError("The matting library download has no checksum.")
     folder = _runtime_dir()
-    if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    wheel = folder / choice["filename"]
+    staging = folder.with_name(folder.name + ".staging")
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    wheel = staging / choice["filename"]
     try:
         download = urllib.request.Request(
             choice["url"], headers={"User-Agent": "vmss"}
@@ -255,13 +327,30 @@ def _download_runtime() -> None:
             "wb"
         ) as handle:
             shutil.copyfileobj(response, handle)
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        if digest != expected:
+            raise RuntimeError("The matting library download failed its checksum.")
         with zipfile.ZipFile(wheel) as archive:
-            archive.extractall(folder)
+            for member in archive.infolist():
+                parts = Path(member.filename).parts
+                if member.filename.startswith("/") or ".." in parts:
+                    raise RuntimeError("The matting library archive is not safe.")
+            archive.extractall(staging)
         wheel.unlink(missing_ok=True)
+        backup = folder.with_name(folder.name + ".bak")
+        shutil.rmtree(backup, ignore_errors=True)
+        if folder.exists():
+            folder.rename(backup)
+        staging.rename(folder)
         if _import_onnxruntime() is None:
             raise RuntimeError("The matting library did not load after download.")
+        shutil.rmtree(backup, ignore_errors=True)
     except Exception:
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
+        if not folder.exists():
+            backup = folder.with_name(folder.name + ".bak")
+            if backup.exists():
+                backup.rename(folder)
         raise
 
 
@@ -548,20 +637,39 @@ def _guided_filter(guide, src, radius: int, eps: float):  # noqa: ANN001, ANN202
 
 
 def fit_matte(alpha, frame):  # noqa: ANN001, ANN202
-    """Fit a soft matte to the full-size picture.
+    """Fit only the uncertain edge to the picture.
 
-    The body the network is sure about stays solid. The room it is sure
-    about stays empty. Hair and the other partial pixels keep their weight,
-    and the guided filter moves that band onto the real color edge.
+    A pixel the network already calls person or room keeps that soft value.
+    The guided filter is mixed in where the network is unsure, which is
+    where hair and fingers live. Nothing is forced to a hard 0 or 1.
     """
     import numpy as np
 
     values = np.clip(alpha, 0.0, 1.0).astype(np.float32)
-    fitted = snap_mask_edges(values, frame, radius=3, eps=0.002)
-    fitted = np.clip(fitted, 0.0, 1.0).astype(np.float32)
-    fitted[values >= 0.8] = 1.0
-    fitted[values <= 0.05] = 0.0
-    return fitted
+    guided = np.clip(snap_mask_edges(values, frame, radius=3, eps=0.002), 0.0, 1.0)
+    uncertainty = np.clip(1.0 - np.abs(values - 0.5) * 2.0, 0.0, 1.0)
+    mixed = guided * uncertainty + values * (1.0 - uncertainty)
+    return np.clip(mixed, 0.0, 1.0).astype(np.float32)
+
+
+def stabilize_matte(current, previous):  # noqa: ANN001, ANN202
+    """Hold a still, uncertain edge. A real move replaces the cut at once.
+
+    Confident pixels and any large change are taken from this frame.
+    Only a small wobble inside the soft band is eased. There is no
+    carried silhouette and no optical flow.
+    """
+    import numpy as np
+
+    fresh = np.clip(current, 0.0, 1.0).astype(np.float32)
+    if previous is None or getattr(previous, "shape", None) != fresh.shape:
+        return fresh
+    prior = np.clip(previous, 0.0, 1.0).astype(np.float32)
+    delta = np.abs(fresh - prior)
+    uncertain = (fresh > 0.15) & (fresh < 0.85) & (delta < 0.25)
+    eased = prior * 0.45 + fresh * 0.55
+    mixed = np.where(uncertain, eased, fresh)
+    return mixed.astype(np.float32)
 
 
 def snap_mask_edges(mask, frame, radius: int | None = None, eps: float | None = None):  # noqa: ANN001, ANN202
@@ -610,20 +718,105 @@ def _cover(image, width: int, height: int):  # noqa: ANN001, ANN202
     return resized[crop_y : crop_y + height, crop_x : crop_x + width].copy()
 
 
-def blend(frame, mask, effect: CameraEffect):  # noqa: ANN001, ANN202
-    """Composite `frame` over a new background. `mask` is 0..1, person = high."""
+def _decontaminate(frame, alpha):  # noqa: ANN001, ANN202
+    """Remove the old room color from partial pixels.
+
+    MODNet does not predict a foreground color. The room showing through
+    a soft hair pixel is estimated from the nearby pixels the matte calls
+    room, then subtracted. Opaque pixels keep the camera color.
+    """
     import numpy as np
 
-    background = _SEGMENTER.background_for(frame, effect)
-    if background.shape[:2] != frame.shape[:2]:
-        background = _cover(background, frame.shape[1], frame.shape[0])
-    weight = np.clip(mask, 0.0, 1.0).astype(np.float32)
-    # A little of the new background crosses the partial pixels, so a soft
-    # hair edge does not keep a hard line of the old room.
-    fringe = np.clip(weight * (1.0 - weight) * 4.0, 0.0, 1.0)
-    weight = weight * (1.0 - 0.12 * fringe)
-    weight = weight[..., None]
-    mixed = frame.astype(np.float32) * weight + background.astype(np.float32) * (1.0 - weight)
+    cv2 = _cv2()
+    values = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+    height, width = frame.shape[:2]
+    long_side = max(height, width, 1)
+    if long_side > 640:
+        scale = 640.0 / long_side
+        small = (
+            max(32, int(round(width * scale))),
+            max(32, int(round(height * scale))),
+        )
+        image = cv2.resize(frame, small, interpolation=cv2.INTER_AREA)
+        small_alpha = cv2.resize(values, small, interpolation=cv2.INTER_AREA)
+    else:
+        image = frame
+        small_alpha = values
+    room = (small_alpha <= 0.08).astype(np.float32)
+    if float(room.mean()) < 0.02:
+        return frame
+    blurred_room = cv2.GaussianBlur(room, (0, 0), 8)
+    blurred_color = cv2.GaussianBlur(
+        image.astype(np.float32) * room[..., None], (0, 0), 8
+    )
+    estimate = blurred_color / np.maximum(blurred_room[..., None], 1e-3)
+    if estimate.shape[:2] != (height, width):
+        estimate = cv2.resize(estimate, (width, height), interpolation=cv2.INTER_LINEAR)
+    weight = values[..., None]
+    foreground = (frame.astype(np.float32) - (1.0 - weight) * estimate) / np.maximum(
+        weight, 0.2
+    )
+    foreground = np.clip(foreground, 0.0, 255.0)
+    partial = ((values > 0.08) & (values < 0.85)).astype(np.float32)[..., None]
+    mixed = frame.astype(np.float32) * (1.0 - partial) + foreground * partial
+    return mixed
+
+
+def _masked_blur(frame, alpha, sigma: float):  # noqa: ANN001, ANN202
+    """Blur only the room, so the person does not bleed into the background."""
+    import numpy as np
+
+    cv2 = _cv2()
+    values = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+    height, width = frame.shape[:2]
+    long_side = max(height, width, 1)
+    if long_side > 480:
+        scale = 480.0 / long_side
+        small = (
+            max(32, int(round(width * scale))),
+            max(32, int(round(height * scale))),
+        )
+        image = cv2.resize(frame, small, interpolation=cv2.INTER_AREA).astype(np.float32)
+        small_alpha = cv2.resize(values, small, interpolation=cv2.INTER_AREA)
+        small_sigma = max(2.0, sigma * scale)
+    else:
+        image = frame.astype(np.float32)
+        small_alpha = values
+        small_sigma = sigma
+    room = np.clip(1.0 - small_alpha, 0.0, 1.0)
+    numerator = cv2.GaussianBlur(image * room[..., None], (0, 0), small_sigma)
+    denominator = cv2.GaussianBlur(room, (0, 0), small_sigma)
+    blurred = numerator / np.maximum(denominator[..., None], 1e-3)
+    if blurred.shape[:2] != (height, width):
+        blurred = cv2.resize(blurred, (width, height), interpolation=cv2.INTER_LINEAR)
+    return np.clip(blurred, 0.0, 255.0)
+
+
+def privacy_frame(shape, effect: CameraEffect):  # noqa: ANN001, ANN202
+    """A frame with the person removed, used when the cut cannot be trusted."""
+    import numpy as np
+
+    canvas = np.zeros(shape, dtype=np.uint8)
+    if effect.background == "color":
+        canvas[:] = effect.bgr()
+    return canvas
+
+
+def blend(frame, mask, effect: CameraEffect):  # noqa: ANN001, ANN202
+    """Composite a decontaminated foreground over the new background."""
+    import numpy as np
+
+    alpha = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    if effect.background == "blur":
+        sigma = max(14.0, frame.shape[1] / 28.0)
+        background = _masked_blur(frame, alpha, sigma)
+    else:
+        background = _SEGMENTER.background_for(frame, effect)
+        if background.shape[:2] != frame.shape[:2]:
+            background = _cover(background, frame.shape[1], frame.shape[0])
+    foreground = _decontaminate(frame, alpha)
+    weight = alpha[..., None]
+    mixed = foreground * weight + background.astype(np.float32) * (1.0 - weight)
     return np.clip(mixed, 0, 255).astype(np.uint8)
 
 
@@ -694,6 +887,7 @@ class CameraFeed:
         self._read_fd: int | None = None
         self._write_fd: int | None = None
         self._closed = False
+        self._opened_size = size
 
     def start(self, device: str, size: tuple[int, int], effect: CameraEffect) -> tuple[int, tuple[int, int]]:
         if effect.needs_segmentation:
@@ -710,8 +904,9 @@ class CameraFeed:
             name="vmss-camera-feed",
             daemon=True,
         )
+        os.set_blocking(write_fd, False)
         self._thread.start()
-        if not self._ready.wait(timeout=5):
+        if not self._ready.wait(timeout=8):
             message = self._error or "Camera did not open for the background effect."
             self.stop()
             raise RuntimeError(message)
@@ -719,7 +914,7 @@ class CameraFeed:
             message = self._error
             self.stop()
             raise RuntimeError(message)
-        return read_fd, (width, height)
+        return read_fd, self._opened_size
 
     def handoff_read_fd(self) -> None:
         """Close this process's read end after FFmpeg has inherited it."""
@@ -739,72 +934,123 @@ class CameraFeed:
 
     def _run(self, device: str, width: int, height: int, effect: CameraEffect) -> None:
         cap = None
+        capture = None
         try:
             cv2 = _cv2()
+            cv2.setNumThreads(1)
             cap = _open_capture(cv2, device, width, height)
             if cap is None or not cap.isOpened():
                 self._error = f"Could not open camera {device} for the background effect."
                 return
-            self._ready.set()
-            # The matte takes longer than one camera frame. A second thread
-            # keeps computing it while this loop writes every camera frame
-            # with the newest finished matte. The matte is not slid forward:
-            # a carried outline is what left the old hand in the picture.
-            shared: dict = {"frame": None, "mask": None}
-            shared_lock = threading.Lock()
-
-            def _follow_camera() -> None:
-                while not self._stop.is_set():
-                    with shared_lock:
-                        current = shared["frame"]
-                        shared["frame"] = None
-                    if current is None:
-                        time.sleep(0.005)
-                        continue
-                    try:
-                        matte = _SEGMENTER.mask(current)
-                    except SegmentationUnavailable:
-                        continue
-                    with shared_lock:
-                        shared["mask"] = matte
-
-            follower = threading.Thread(
-                target=_follow_camera, name="vmss-camera-matte", daemon=True
+            actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or width
+            actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or height
+            actual_w -= actual_w % 2
+            actual_h -= actual_h % 2
+            actual_w = max(2, actual_w)
+            actual_h = max(2, actual_h)
+            self._opened_size = (actual_w, actual_h)
+            fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+            fourcc_name = "".join(chr((fourcc >> (8 * i)) & 0xFF) for i in range(4))
+            log(
+                "info",
+                "Camera opened for the background",
+                f"asked={width}x{height} actual={actual_w}x{actual_h} "
+                f"fps={cap.get(cv2.CAP_PROP_FPS):.2f} format={fourcc_name!r}",
             )
-            follower.start()
-            try:
+            self._ready.set()
+            slot: dict = {"item": None}
+            slot_lock = threading.Lock()
+            slot_ready = threading.Event()
+
+            def _capture() -> None:
+                frame_id = 0
                 while not self._stop.is_set():
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         time.sleep(0.02)
                         continue
-                    if frame.shape[1] != width or frame.shape[0] != height:
-                        frame = cv2.resize(frame, (width, height))
-                    with shared_lock:
-                        shared["frame"] = frame.copy()
-                        matte = shared["mask"]
-                    if matte is None or matte.shape[:2] != frame.shape[:2]:
+                    if frame.shape[1] != actual_w or frame.shape[0] != actual_h:
+                        frame = cv2.resize(frame, (actual_w, actual_h))
+                    item = (frame_id, time.monotonic_ns(), frame)
+                    frame_id += 1
+                    with slot_lock:
+                        slot["item"] = item
+                        slot_ready.set()
+
+            capture = threading.Thread(target=_capture, name="vmss-camera-capture", daemon=True)
+            capture.start()
+            previous = None
+            failures = 0
+            origin_mono: float | None = None
+            origin_ts: int | None = None
+            stats = {"out": 0, "infer_ms": []}
+            last_log = time.monotonic()
+            while not self._stop.is_set():
+                if not slot_ready.wait(0.2):
+                    continue
+                with slot_lock:
+                    item = slot["item"]
+                    slot["item"] = None
+                    slot_ready.clear()
+                if item is None:
+                    continue
+                _frame_id, timestamp_ns, frame = item
+                try:
+                    started = time.perf_counter()
+                    alpha = stabilize_matte(_SEGMENTER.mask(frame), previous)
+                    painted = blend(frame, alpha, effect)
+                    infer_ms = (time.perf_counter() - started) * 1000.0
+                except Exception as exc:  # noqa: BLE001
+                    failures += 1
+                    message = str(exc) or exc.__class__.__name__
+                    log("error", "Background cut failed", message)
+                    if failures < 3:
                         continue
-                    try:
-                        painted = blend(frame, matte, effect)
-                    except SegmentationUnavailable:
-                        painted = frame
-                    if painted.shape[1] != width or painted.shape[0] != height:
-                        painted = cv2.resize(painted, (width, height))
-                    if not self._write_all(np_bytes(painted)):
-                        break
-            finally:
-                self._stop.set()
-                follower.join(timeout=2.0)
-        except SegmentationUnavailable as exc:
-            self._error = str(exc)
+                    self._error = (
+                        "Background replacement stopped so the room would not be shown. "
+                        + message
+                    )
+                    self._write_all(np_bytes(privacy_frame(frame.shape, effect)))
+                    break
+                failures = 0
+                previous = alpha
+                self._pace(origin_mono, origin_ts, timestamp_ns)
+                if origin_mono is None:
+                    origin_mono = time.monotonic()
+                    origin_ts = timestamp_ns
+                if self._stop.is_set() or not self._write_all(np_bytes(painted)):
+                    break
+                stats["out"] += 1
+                stats["infer_ms"].append(infer_ms)
+                now = time.monotonic()
+                if now - last_log >= 5.0 and stats["infer_ms"]:
+                    samples = sorted(stats["infer_ms"])
+                    mid = samples[len(samples) // 2]
+                    high = samples[min(len(samples) - 1, int(len(samples) * 0.95))]
+                    log(
+                        "info",
+                        "Background timing",
+                        f"processed={stats['out']} infer_p50_ms={mid:.0f} infer_p95_ms={high:.0f}",
+                    )
+                    stats = {"out": 0, "infer_ms": []}
+                    last_log = now
         except Exception as exc:  # noqa: BLE001
             self._error = str(exc) or exc.__class__.__name__
         finally:
             self._ready.set()
+            self._stop.set()
+            if capture is not None:
+                capture.join(timeout=1.0)
             if cap is not None:
                 cap.release()
             self._close_write()
+
+    def _pace(self, origin_mono: float | None, origin_ts: int | None, timestamp_ns: int) -> None:
+        if origin_mono is None or origin_ts is None:
+            return
+        target = origin_mono + max(0.0, (timestamp_ns - origin_ts) / 1_000_000_000)
+        while not self._stop.is_set() and time.monotonic() < target:
+            time.sleep(0.004)
 
     def _write_all(self, payload: bytes) -> bool:
         fd = self._write_fd
@@ -814,8 +1060,13 @@ class CameraFeed:
         while view:
             if self._stop.is_set():
                 return False
+            _, writable, _ = select.select([], [fd], [], 0.05)
+            if not writable:
+                continue
             try:
                 written = os.write(fd, view)
+            except BlockingIOError:
+                continue
             except (BrokenPipeError, OSError):
                 return False
             if written <= 0:

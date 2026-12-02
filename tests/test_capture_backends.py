@@ -82,6 +82,24 @@ class CaptureBackendTests(unittest.TestCase):
         self.assertIn("-atomic_writing", command)
         self.assertIn("force-cfr=0", command)
 
+    def test_processed_camera_frames_are_not_duplicated(self) -> None:
+        config = RecordConfig(
+            output_dir=Path("/tmp"),
+            include_screen=False,
+            include_camera=True,
+            include_mic=False,
+            include_system=False,
+            camera_device="/dev/video0",
+            camera_feed="pipe:3",
+            camera_feed_fd=3,
+            camera_feed_size=(1280, 720),
+        )
+        with patch("screen_recorder.recorder.screen_size", return_value=(1920, 1080)):
+            command = Recorder()._build_command("ffmpeg", config, Path("/tmp/out.mp4"))
+        graph = command[command.index("-filter_complex") + 1]
+        self.assertNotIn("fps=25", graph)
+        self.assertIn("split=2", graph)
+
     def test_the_sharpest_30fps_mjpeg_mode_is_chosen(self) -> None:
         listing = """
         [0]: 'YUYV' (YUYV 4:2:2)

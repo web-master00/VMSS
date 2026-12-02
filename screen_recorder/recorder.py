@@ -710,7 +710,12 @@ class Recorder:
                 f"[bg][cam]overlay=W-w-{margin}:H-h-{margin}:format=auto:eof_action=repeat[{video_label}]"
             )
         elif camera_i is not None:
-            filters.append(camera_filter(config.effect, camera_i, fps, "camfull", pip=None))
+            if config.camera_feed and not config.include_screen:
+                # Each pipe frame is already one processed picture, paced to
+                # its capture time. An fps filter would invent duplicates.
+                filters.append(f"[{camera_i}:v]format=yuv420p[camfull]")
+            else:
+                filters.append(camera_filter(config.effect, camera_i, fps, "camfull", pip=None))
             # The saved camera recording stays at the captured size. Scaling it
             # up to the monitor is what softened the picture.
             if camera_size == (width, height):
@@ -734,10 +739,16 @@ class Recorder:
         # The UI preview is deliberately downscaled before JPEG encoding.  A
         # 10fps 960px-wide frame feels responsive while avoiding full-HD JPEG
         # writes competing with the actual recording pipeline.
-        filters.append(
-            f"[vout]fps={fps},split=2[vrec][vpre];"
-            f"[vpre]fps=10,scale=960:-2:flags=fast_bilinear[vprev]"
-        )
+        if config.camera_feed and not config.include_screen:
+            filters.append(
+                "[vout]split=2[vrec][vpre];"
+                "[vpre]fps=10,scale=960:-2:flags=fast_bilinear[vprev]"
+            )
+        else:
+            filters.append(
+                f"[vout]fps={fps},split=2[vrec][vpre];"
+                f"[vpre]fps=10,scale=960:-2:flags=fast_bilinear[vprev]"
+            )
 
         audio_map: str | None = None
         if audio_i is not None:
