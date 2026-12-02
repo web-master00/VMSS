@@ -169,12 +169,12 @@ class BackgroundBlendTests(unittest.TestCase):
         self.assertEqual(height % 32, 0)
         self.assertEqual(max(width, height), 320)
 
-    def test_the_body_becomes_opaque_and_hair_stays_soft(self) -> None:
-        mask = np.array([[0.02, 0.4], [0.9, 0.7]], dtype=np.float32)
+    def test_hair_becomes_solid_and_only_a_fringe_stays_soft(self) -> None:
+        mask = np.array([[0.02, 0.12], [0.9, 0.4]], dtype=np.float32)
         tight = tighten_matte(mask)
         self.assertEqual(float(tight[0, 0]), 0.0)
+        self.assertAlmostEqual(float(tight[0, 1]), 0.12, places=5)
         self.assertEqual(float(tight[1, 0]), 1.0)
-        self.assertAlmostEqual(float(tight[0, 1]), 0.4, places=5)
         self.assertEqual(float(tight[1, 1]), 1.0)
 
     def test_a_hole_in_the_person_is_filled(self) -> None:
@@ -189,16 +189,11 @@ class BackgroundBlendTests(unittest.TestCase):
         held = hold_mask(room, high, dt=1.0 / 30.0)
         self.assertLess(float(held[0, 0]), 0.1)
 
-    def test_the_hair_strip_eases_instead_of_sticking(self) -> None:
+    def test_the_new_cut_replaces_the_old_one_immediately(self) -> None:
         high = np.full((4, 4), 0.9, dtype=np.float32)
         hair = np.full((4, 4), 0.4, dtype=np.float32)
-        held = high
-        for _ in range(2):
-            held = hold_mask(hair, held, dt=1.0 / 30.0)
-        self.assertGreater(float(held[0, 0]), 0.6)
-        for _ in range(10):
-            held = hold_mask(hair, held, dt=1.0 / 30.0)
-        self.assertLess(float(held[0, 0]), 0.5)
+        held = hold_mask(hair, high, dt=1.0 / 30.0)
+        self.assertAlmostEqual(float(held[0, 0]), 0.4, places=5)
 
     def test_the_previous_cut_follows_motion(self) -> None:
         previous = np.zeros((40, 48), dtype=np.float32)

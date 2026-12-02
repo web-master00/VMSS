@@ -8,10 +8,9 @@ effect downloads ONNX Runtime into the VMSS data folder.
 
 If that library is not available, the cut falls back to Google's
 MediaPipe selfie model (Apache-2.0). That mask is only a 256x256 guess,
-so it is closed up before use. The previous matte is shifted with the
-motion of the frame. A pixel the model is sure is room is dropped on
-that frame. Only the uncertain strip, mostly hair, stays soft and is
-held for a fraction of a second.
+so it is closed up before use. Hair is kept solid, with only a thin
+fringe left soft. While the next matte is computing, the last one is
+shifted onto the current frame so the room does not sit on the person.
 """
 
 from __future__ import annotations
@@ -64,41 +63,25 @@ class _Segmenter:
             self._prev_time = None
 
     def mask(self, frame):  # noqa: ANN001
-        import numpy as np
-
         with self._lock:
             self._load()
             cv2 = _cv2()
             if self._session is not None:
                 small = tighten_matte(_matting_alpha(self._session, frame))
-            else:
-                boosted = _boost_contrast(frame)
-                blob = cv2.dnn.blobFromImage(
-                    boosted, 1.0 / 255.0, (256, 256), swapRB=True
+                full = cv2.resize(
+                    small,
+                    (frame.shape[1], frame.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
                 )
-                self._net.setInput(blob)
-                output = self._net.forward()
-                small = solidify_mask(np.array(output[0, 0], dtype=np.float32))
-            now = time.monotonic()
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            gray_small = cv2.resize(
-                gray, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_AREA
+                return commit_trimap(full)
+            boosted = _boost_contrast(frame)
+            blob = cv2.dnn.blobFromImage(
+                boosted, 1.0 / 255.0, (256, 256), swapRB=True
             )
-            if self._prev_time is not None and now - self._prev_time > 1.5:
-                self._prev_mask = None
-                self._prev_gray = None
-            dt = 1.0 / 30.0
-            if self._prev_time is not None:
-                dt = now - self._prev_time
-            shifted = shift_mask(self._prev_mask, self._prev_gray, gray_small)
-            held = hold_mask(small, shifted, dt)
-            self._prev_mask = held
-            self._prev_gray = gray_small
-            self._prev_time = now
-            if self._kind == "matting":
-                snapped = snap_mask_edges(held, frame, radius=1, eps=0.002)
-                return commit_trimap(snapped)
-            return snap_mask_edges(held, frame)
+            self._net.setInput(blob)
+            output = self._net.forward()
+            small = solidify_mask(output[0, 0].astype("float32"))
+            return snap_mask_edges(small, frame)
 
     def background_for(self, frame, effect: CameraEffect):  # noqa: ANN001
         cv2 = _cv2()
@@ -306,11 +289,11 @@ def _matting_alpha(session, frame):  # noqa: ANN001, ANN202
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
-def commit_trimap(mask, room: float = 0.32, person: float = 0.52):  # noqa: ANN001, ANN202
-    """Make a sure body solid and a sure room empty. Leave the hair strip soft.
+def commit_trimap(mask, room: float = 0.08, person: float = 0.22):  # noqa: ANN001, ANN202
+    """Make hair and body solid. Only a thin fringe stays translucent.
 
-    The two cutoffs are the trimap from closed-form matting: only the
-    unknown band between them is allowed to stay translucent.
+    A wide soft band is what lets the replacement room show through the
+    hair. Pixels the model even partly calls a person are kept opaque.
     """
     import numpy as np
 
@@ -379,11 +362,25 @@ def shift_mask(previous, previous_gray, gray):  # noqa: ANN001, ANN202
     if previous_gray.shape != gray.shape or previous.shape != gray.shape:
         return previous
     cv2 = _cv2()
-    flow = _motion_from(gray, previous_gray)
+    height, width = previous.shape
+    small_w, small_h = width, height
+    gray_now, gray_prev = gray, previous_gray
+    long_side = max(height, width)
+    if long_side > 320:
+        scale = 320.0 / long_side
+        small_w = max(16, int(round(width * scale)))
+        small_h = max(16, int(round(height * scale)))
+        gray_prev = cv2.resize(previous_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        gray_now = cv2.resize(gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    flow = _motion_from(gray_now, gray_prev)
     if flow is None:
         return previous
-    flow = np.clip(flow, -24.0, 24.0)
-    height, width = previous.shape
+    if flow.shape[1] != width or flow.shape[0] != height:
+        flow = cv2.resize(flow, (width, height), interpolation=cv2.INTER_LINEAR)
+        flow = flow.copy()
+        flow[..., 0] *= width / float(small_w)
+        flow[..., 1] *= height / float(small_h)
+    flow = np.clip(flow, -48.0, 48.0)
     grid_x, grid_y = np.meshgrid(np.arange(width), np.arange(height))
     map_x = (grid_x + flow[..., 0]).astype(np.float32)
     map_y = (grid_y + flow[..., 1]).astype(np.float32)
@@ -398,28 +395,15 @@ def shift_mask(previous, previous_gray, gray):  # noqa: ANN001, ANN202
 
 
 def hold_mask(current, previous, dt: float, motion: float = 0.0):  # noqa: ANN001, ANN202
-    """Follow this frame. Sure room is dropped now. The hair strip eases over.
+    """Use this frame's matte immediately.
 
-    `motion` is unused. A moving person is handled by shifting the previous
-    matte first, then trusting a confident room pixel immediately.
+    Blending with the previous cut is what left the room visible after a
+    movement. The live picture shifts the last finished matte instead.
     """
     import numpy as np
 
-    del motion
-    current = np.clip(current, 0.0, 1.0).astype(np.float32)
-    if previous is None or getattr(previous, "shape", None) != current.shape:
-        return current.copy()
-    dt = min(max(float(dt), 0.0), 0.4)
-    previous = previous.astype(np.float32)
-    # Body locks on quickly. The unknown band, where hair lives, takes about
-    # a tenth of a second. Anything the model calls room replaces the old cut.
-    person_tau = 0.03
-    band_tau = 0.12
-    tau = np.where(current >= 0.52, person_tau, band_tau).astype(np.float32)
-    alpha = (1.0 - np.exp(-dt / tau)).astype(np.float32)
-    mixed = previous + alpha * (current - previous)
-    mixed = np.where(current <= 0.32, current, mixed)
-    return np.clip(mixed, 0.0, 1.0).astype(np.float32)
+    del previous, dt, motion
+    return np.clip(current, 0.0, 1.0).astype(np.float32).copy()
 
 
 def _guided_filter(guide, src, radius: int, eps: float):  # noqa: ANN001, ANN202
@@ -618,7 +602,7 @@ class CameraFeed:
             # The matte takes longer than one camera frame. A second thread
             # keeps computing it while this loop writes every camera frame
             # with the newest finished matte, so the recording stays smooth.
-            shared: dict = {"frame": None, "mask": None}
+            shared: dict = {"frame": None, "mask": None, "gray": None}
             shared_lock = threading.Lock()
 
             def _follow_camera() -> None:
@@ -633,8 +617,10 @@ class CameraFeed:
                         matte = _SEGMENTER.mask(current)
                     except SegmentationUnavailable:
                         continue
+                    gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
                     with shared_lock:
                         shared["mask"] = matte
+                        shared["gray"] = gray
 
             follower = threading.Thread(
                 target=_follow_camera, name="vmss-camera-matte", daemon=True
@@ -651,8 +637,12 @@ class CameraFeed:
                     with shared_lock:
                         shared["frame"] = frame.copy()
                         matte = shared["mask"]
+                        base_gray = shared["gray"]
                     if matte is None or matte.shape[:2] != frame.shape[:2]:
                         continue
+                    if base_gray is not None and base_gray.shape[:2] == frame.shape[:2]:
+                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                        matte = shift_mask(matte, base_gray, gray)
                     try:
                         painted = blend(frame, matte, effect)
                     except SegmentationUnavailable:
