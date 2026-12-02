@@ -13,9 +13,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__
-
-DEB_NAME = f"vmss_{__version__}_all.deb"
+# One stable file. The app used to ask for vmss_<its own version>_all.deb,
+# so an already-installed copy never looked for a newer package.
+DEB_NAME = "vmss_latest_all.deb"
 DEB_URL = f"https://github.com/web-master00/VMSS/raw/main/dist/{DEB_NAME}"
 CACHE_DIR = Path.home() / ".cache" / "vmss"
 _DOWNLOAD_ERROR = "Could not download the update. Check the internet connection and try again."
@@ -47,7 +47,7 @@ def update_from_github(cache: Path = CACHE_DIR) -> None:
     package = cache / DEB_NAME
     fetch_package(package)
     result = subprocess.run(
-        privilege_command("apt-get", "install", "-y", str(package)),
+        privilege_command("apt-get", "install", "--reinstall", "-y", str(package)),
         check=False,
         capture_output=True,
         text=True,

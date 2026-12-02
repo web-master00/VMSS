@@ -10,7 +10,7 @@ without configuring a full live-streaming studio.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**[Download VMSS for Ubuntu (.deb)](https://github.com/web-master00/VMSS/raw/main/dist/vmss_0.1.1_all.deb)**
+**[Download VMSS for Ubuntu (.deb)](https://github.com/web-master00/VMSS/raw/main/dist/vmss_latest_all.deb)**
 
 Open the downloaded file and press **Install**. Ubuntu adds VMSS to the app menu and installs the packages it needs. No terminal is required.
 

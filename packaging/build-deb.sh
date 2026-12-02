@@ -116,4 +116,9 @@ chmod 755 "${PKG}/DEBIAN/postinst"
 mkdir -p "${ROOT}/dist"
 OUT="${ROOT}/dist/vmss_${VERSION}_all.deb"
 dpkg-deb --root-owner-group --build "${PKG}" "${OUT}" >/dev/null
+# The Update button on 0.1.1 only downloads the 0.1.1 filename.
+# Publish the new package under that name too, and under a stable name
+# the current updater requests.
+cp -f "${OUT}" "${ROOT}/dist/vmss_latest_all.deb"
+cp -f "${OUT}" "${ROOT}/dist/vmss_0.1.1_all.deb"
 echo "${OUT}"
