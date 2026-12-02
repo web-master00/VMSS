@@ -747,7 +747,11 @@ function renderLook() {
   if (colorRow) colorRow.hidden = state.look.background !== "color";
   if (imageRow) imageRow.hidden = state.look.background !== "image";
   const image = $("bgImage");
-  if (image) image.value = state.look.image || "";
+  if (image) {
+    const path = state.look.image || "";
+    image.value = path ? path.split("/").pop() : "";
+    image.title = path;
+  }
   const color = $("bgColor");
   if (color && color.value !== state.look.color) color.value = state.look.color;
 }
@@ -803,6 +807,10 @@ function renderSyncProfile() {
       : "No saved calibration for this setup — currently using this session’s value.";
 }
 
+function saveLook() {
+  bridge("save_look", cameraEffectPayload());
+}
+
 function requestSyncProfile() {
   if (state.recording) return;
   bridge("get_sync_profile", syncProfileConfig());
@@ -815,7 +823,20 @@ window.nexus = {
   },
   setBackgroundImage(path) {
     state.look.image = path || "";
-    state.look.background = "image";
+    state.look.background = path ? "image" : state.look.background;
+    renderLook();
+    syncCameraPreview();
+    saveLook();
+  },
+  setLook(look) {
+    if (!look) return;
+    state.look.blur = !!look.camera_blur;
+    state.look.tint = look.camera_tint || "none";
+    state.look.frame = !!look.camera_frame;
+    state.look.rounded = !!look.camera_rounded;
+    state.look.background = look.background || "off";
+    state.look.color = look.background_color || "#241430";
+    state.look.image = look.background_image || "";
     renderLook();
     syncCameraPreview();
   },
@@ -1037,7 +1058,7 @@ $("btnStop").addEventListener("click", () => {
 });
 $("btnUpdate").addEventListener("click", () => {
   if (state.recording || state.busy) return;
-  if (!confirm("Download the latest VMSS from GitHub and reinstall it?")) return;
+  if (!confirm("Install the latest VMSS? Ubuntu will ask for your password in a window.")) return;
   setBusy(
     "working",
     "Updating VMSS",
@@ -1145,19 +1166,29 @@ document.querySelectorAll("#styleChips .chip").forEach((chip) => {
     else state.look.tint = state.look.tint === style ? "none" : style;
     renderLook();
     syncCameraPreview();
+    saveLook();
   });
 });
 document.querySelectorAll("#bgChips .chip").forEach((chip) => {
   chip.addEventListener("click", () => {
     if (chip.disabled) return;
+    const previous = state.look.background;
     state.look.background = chip.dataset.bg || "off";
+    if (state.look.background === "image" && !state.look.image) {
+      state.look.background = previous;
+      renderLook();
+      bridge("browse_background");
+      return;
+    }
     renderLook();
     syncCameraPreview();
+    saveLook();
   });
 });
 $("bgColor").addEventListener("input", () => {
   state.look.color = $("bgColor").value;
   syncCameraPreview();
+  saveLook();
 });
 $("btnBgImage").addEventListener("click", () => {
   if (state.recording || state.busy) return;

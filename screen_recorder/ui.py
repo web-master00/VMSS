@@ -21,7 +21,12 @@ from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
 from .background import SegmentationUnavailable, apply_preview, ensure_segmenter
 from .update import relaunch_installed_app, update_from_github
 from .countdown import CountdownOverlay
-from .effects import CameraEffect
+from .effects import (
+    CameraEffect,
+    load_saved_look,
+    remember_background_image,
+    save_look,
+)
 from .devices import (
     PulseAudioMix,
     capture_backend,
@@ -245,6 +250,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 )
             self._push_library()
             self._push_logs()
+            if action == "ready":
+                self._push_look()
         elif action == "list_recordings":
             self._push_library()
         elif action == "list_logs":
@@ -274,6 +281,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self._set_camera_preview_timer()
             if not self._camera_preview_on:
                 self._run_js("window.nexus && window.nexus.setLiveCameraFrame(null);")
+        elif action == "save_look":
+            save_look(CameraEffect.from_payload(payload))
         elif action == "browse_background":
             self._browse_background()
         elif action == "get_sync_profile":
@@ -932,13 +941,32 @@ class MainWindow(Gtk.ApplicationWindow):
         image_filter.add_pattern("*.jpg")
         image_filter.add_pattern("*.jpeg")
         dialog.add_filter(image_filter)
+        saved_image = str(load_saved_look().get("background_image") or "")
+        start_in = Path(saved_image).parent if saved_image else Path.home() / "Pictures"
+        if start_in.is_dir():
+            dialog.set_current_folder(str(start_in))
         response = dialog.run()
         if response == Gtk.ResponseType.OK and dialog.get_filename():
-            self._run_js(
-                "window.nexus && window.nexus.setBackgroundImage("
-                f"{json.dumps(dialog.get_filename())});"
-            )
+            try:
+                stored = remember_background_image(Path(dialog.get_filename()))
+            except OSError as exc:
+                self._js_status(f"Could not save that image: {exc}")
+            else:
+                current = CameraEffect.from_payload(load_saved_look())
+                current.background = "image"
+                current.background_image = str(stored)
+                save_look(current)
+                self._run_js(
+                    "window.nexus && window.nexus.setBackgroundImage("
+                    f"{json.dumps(str(stored))});"
+                )
         dialog.destroy()
+
+    def _push_look(self) -> None:
+        self._run_js(
+            "window.nexus && window.nexus.setLook && window.nexus.setLook("
+            f"{json.dumps(load_saved_look())});"
+        )
 
     def _update_from_github(self) -> None:
         if self._updating:
@@ -1225,6 +1253,9 @@ class MainWindow(Gtk.ApplicationWindow):
                 source_width=source_width,
                 crop_picture_in_picture=include_screen,
             )
+            if not include_screen:
+                self._indicator.lift()
+                self._teleprompter.lift()
         return False
 
     def _stop_recording(self) -> bool:

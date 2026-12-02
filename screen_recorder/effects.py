@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 TINTS = ("none", "warm", "cool", "mono")
 BACKGROUNDS = ("off", "blur", "color", "image")
 DEFAULT_BACKGROUND_COLOR = "#241430"
+LOOK_PATH = Path.home() / ".local" / "share" / "vmss" / "camera-look.json"
+BACKGROUND_DIR = Path.home() / ".local" / "share" / "vmss" / "backgrounds"
 
 _TINT_FILTERS = {
     "warm": "colorbalance=rs=0.10:gs=0.03:bs=-0.12:rm=0.05:bm=-0.05",
@@ -103,6 +107,65 @@ class CameraEffect:
         green = int(color[2:4], 16)
         blue = int(color[4:6], 16)
         return blue, green, red
+
+
+def remember_background_image(source: Path, folder: Path = BACKGROUND_DIR) -> Path:
+    """Copy a chosen picture into VMSS's own folder and return that copy."""
+    if not source.is_file():
+        raise RuntimeError("Choose a background image before recording.")
+    folder.mkdir(parents=True, exist_ok=True)
+    suffix = source.suffix.lower() if source.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"} else ".png"
+    destination = folder / f"background{suffix}"
+    if source.resolve() != destination.resolve():
+        shutil.copyfile(source, destination)
+    return destination
+
+
+def save_look(effect: CameraEffect, path: Path = LOOK_PATH) -> None:
+    payload = {
+        "camera_blur": effect.blur,
+        "camera_tint": effect.tint,
+        "camera_frame": effect.frame,
+        "camera_rounded": effect.rounded,
+        "background": effect.background,
+        "background_color": effect.background_color,
+        "background_image": effect.background_image or "",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def load_saved_look(path: Path = LOOK_PATH) -> dict:
+    """Return the last camera look. A missing image is not treated as selected."""
+    blank = CameraEffect()
+    if not path.is_file():
+        return _look_payload(blank)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return _look_payload(blank)
+    if not isinstance(raw, dict):
+        return _look_payload(blank)
+    effect = CameraEffect.from_payload(raw)
+    image = Path(effect.background_image) if effect.background_image else None
+    if effect.background == "image" and (image is None or not image.is_file()):
+        effect.background = "off"
+        effect.background_image = None
+    return _look_payload(effect)
+
+
+def _look_payload(effect: CameraEffect) -> dict:
+    return {
+        "camera_blur": effect.blur,
+        "camera_tint": effect.tint,
+        "camera_frame": effect.frame,
+        "camera_rounded": effect.rounded,
+        "background": effect.background,
+        "background_color": effect.background_color,
+        "background_image": effect.background_image or "",
+    }
 
 
 def _hex_color(value: str) -> bool:

@@ -70,10 +70,36 @@ sed -i "s|^Exec=.*|Exec=${BIN_DIR}/screen-recorder|" "${DESKTOP_DIR}/screen-reco
 sed -i "s|^Icon=.*|Icon=vmss|" "${DESKTOP_DIR}/screen-recorder.desktop"
 sed -i "s|^Name=.*|Name=VMSS|" "${DESKTOP_DIR}/screen-recorder.desktop"
 
+# The .deb and this script install to different folders and both name the
+# menu entry VMSS. Remove the one we did not just write so only one remains.
+if [[ "${PREFIX}" == "/usr/local" ]]; then
+  if dpkg -s vmss >/dev/null 2>&1; then
+    apt-get remove -y vmss
+  fi
+  rm -rf /usr/share/vmss
+  rm -f /usr/bin/screen-recorder
+  rm -f /usr/share/applications/vmss.desktop
+  rm -f /usr/share/pixmaps/vmss.png
+else
+  rm -rf /usr/local/share/screen-recorder
+  rm -f /usr/local/bin/screen-recorder
+  rm -f /usr/local/share/applications/screen-recorder.desktop
+  rm -f /usr/local/share/pixmaps/vmss.png
+fi
+for size in 48 64 128 256 512; do
+  if [[ "${PREFIX}" == "/usr/local" ]]; then
+    rm -f "/usr/share/icons/hicolor/${size}x${size}/apps/vmss.png"
+  else
+    rm -f "/usr/local/share/icons/hicolor/${size}x${size}/apps/vmss.png"
+  fi
+done
+
 if command -v update-desktop-database >/dev/null; then
-  update-desktop-database "${DESKTOP_DIR}" >/dev/null 2>&1 || true
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  update-desktop-database /usr/local/share/applications >/dev/null 2>&1 || true
 fi
 if command -v gtk-update-icon-cache >/dev/null; then
+  gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
   gtk-update-icon-cache -f "${PREFIX}/share/icons/hicolor" >/dev/null 2>&1 || true
 fi
 

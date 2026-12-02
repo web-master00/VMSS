@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
@@ -17,7 +18,14 @@ from screen_recorder.background import (
     snap_mask_edges,
     solidify_mask,
 )
-from screen_recorder.effects import CameraEffect, camera_filter, preview_filter
+from screen_recorder.effects import (
+    CameraEffect,
+    camera_filter,
+    load_saved_look,
+    preview_filter,
+    remember_background_image,
+    save_look,
+)
 from screen_recorder.recorder import RecordConfig, Recorder
 
 
@@ -57,6 +65,35 @@ class CameraEffectTests(unittest.TestCase):
         preview = preview_filter(effect, 640, 360)
         self.assertNotIn("scale=", preview)
         self.assertIn("format=rgba", preview)
+
+    def test_chosen_background_image_is_remembered(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chosen = root / "room.jpg"
+            chosen.write_bytes(b"jpeg")
+            store = root / "camera-look.json"
+            folder = root / "backgrounds"
+            stored = remember_background_image(chosen, folder)
+            self.assertTrue(stored.is_file())
+            self.assertEqual(stored.parent, folder)
+            save_look(
+                CameraEffect(background="image", background_image=str(stored)),
+                store,
+            )
+            loaded = load_saved_look(store)
+        self.assertEqual(loaded["background"], "image")
+        self.assertEqual(loaded["background_image"], str(stored))
+
+    def test_missing_saved_image_is_not_selected(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = Path(tmp) / "camera-look.json"
+            save_look(
+                CameraEffect(background="image", background_image=str(Path(tmp) / "gone.jpg")),
+                store,
+            )
+            loaded = load_saved_look(store)
+        self.assertEqual(loaded["background"], "off")
+        self.assertEqual(loaded["background_image"], "")
 
     def test_recording_command_keeps_v4l2_for_style_only(self) -> None:
         config = RecordConfig(

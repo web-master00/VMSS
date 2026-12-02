@@ -40,6 +40,15 @@ class RecordIndicator:
         if self._tick_id is None:
             self._tick_id = GLib.timeout_add(1000, self._on_tick)
 
+    def lift(self) -> None:
+        """Keep the stop control above a full-screen camera view."""
+        if self._win is None or not self._win.get_visible():
+            return
+        self._win.set_keep_above(True)
+        window = self._win.get_window()
+        if window is not None:
+            window.raise_()
+
     def hide(self) -> None:
         if self._pulse_id is not None:
             GLib.source_remove(self._pulse_id)
@@ -194,7 +203,11 @@ class RecordIndicator:
 
 
 class RecordingCameraOverlay:
-    """Bottom-right self-view cropped from ffmpeg's downscaled recording preview."""
+    """Live self-view while recording.
+
+    With the screen in the take, this is a small tile in the bottom-right.
+    A camera-only take fills the screen with you.
+    """
 
     def __init__(self) -> None:
         self._win: Gtk.Window | None = None
@@ -206,6 +219,7 @@ class RecordingCameraOverlay:
         self._margin = 24
         self._source_width: int | None = None
         self._crop_picture_in_picture = True
+        self._full_size: tuple[int, int] | None = None
 
     def show(
         self,
@@ -223,8 +237,10 @@ class RecordingCameraOverlay:
         self._crop_picture_in_picture = crop_picture_in_picture
         if self._win is None:
             self._win = self._build()
-        self._position()
+        self._apply_layout()
         self._win.show_all()
+        if not self._crop_picture_in_picture:
+            self._win.fullscreen()
         if self._tick_id is None:
             self._tick_id = GLib.timeout_add(200, self._refresh)
         self._refresh()
@@ -234,6 +250,7 @@ class RecordingCameraOverlay:
             GLib.source_remove(self._tick_id)
             self._tick_id = None
         if self._win is not None:
+            self._win.unfullscreen()
             self._win.hide()
 
     def destroy(self) -> None:
@@ -243,13 +260,13 @@ class RecordingCameraOverlay:
             self._win = None
 
     def _build(self) -> Gtk.Window:
-        win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         win.set_decorated(False)
         win.set_keep_above(True)
         win.set_skip_taskbar_hint(True)
         win.set_skip_pager_hint(True)
         win.set_accept_focus(False)
-        win.set_resizable(False)
+        win.set_resizable(True)
         win.set_default_size(242, 182)
         win.set_app_paintable(True)
         win.set_tooltip_text("Drag to move your live camera view")
@@ -263,9 +280,19 @@ class RecordingCameraOverlay:
           border: 1px solid rgba(255, 255, 255, 0.32);
           box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
         }
+        window.rec-camera-full {
+          background: #000;
+          border-radius: 0;
+          border: none;
+          box-shadow: none;
+        }
         image.rec-camera-image {
           border-radius: 12px;
           margin: 1px;
+        }
+        window.rec-camera-full image.rec-camera-image {
+          border-radius: 0;
+          margin: 0;
         }
         """
         provider = Gtk.CssProvider()
@@ -288,9 +315,45 @@ class RecordingCameraOverlay:
     @staticmethod
     def _on_drag_start(win: Gtk.Window, event: Gdk.EventButton) -> bool:
         if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 1:
+            if "rec-camera-full" in win.get_style_context().list_classes():
+                return False
             win.begin_move_drag(event.button, int(event.x_root), int(event.y_root), event.time)
             return True
         return False
+
+    def _apply_layout(self) -> None:
+        assert self._win is not None and self._image is not None
+        style = self._win.get_style_context()
+        if self._crop_picture_in_picture:
+            style.remove_class("rec-camera-full")
+            self._full_size = None
+            self._win.unfullscreen()
+            self._image.set_size_request(240, 180)
+            self._win.set_tooltip_text("Drag to move your live camera view")
+            self._position()
+            return
+        style.add_class("rec-camera-full")
+        display = self._win.get_display()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        geo = monitor.get_geometry()
+        self._full_size = (geo.width, geo.height)
+        self._image.set_size_request(geo.width, geo.height)
+        self._win.set_tooltip_text("You fill the screen in this recording")
+        self._win.move(geo.x, geo.y)
+        self._win.resize(geo.width, geo.height)
+
+    def _cover(self, pixbuf: GdkPixbuf.Pixbuf, width: int, height: int) -> GdkPixbuf.Pixbuf:
+        scale = max(width / pixbuf.get_width(), height / pixbuf.get_height())
+        scaled_w = max(1, round(pixbuf.get_width() * scale))
+        scaled_h = max(1, round(pixbuf.get_height() * scale))
+        scaled = pixbuf.scale_simple(scaled_w, scaled_h, GdkPixbuf.InterpType.BILINEAR)
+        if scaled is None:
+            return pixbuf
+        crop_x = max(0, (scaled_w - width) // 2)
+        crop_y = max(0, (scaled_h - height) // 2)
+        crop_w = min(width, scaled.get_width() - crop_x)
+        crop_h = min(height, scaled.get_height() - crop_y)
+        return scaled.new_subpixbuf(crop_x, crop_y, crop_w, crop_h)
 
     def _refresh(self) -> bool:
         if self._win is None or not self._win.get_visible() or self._image is None:
@@ -311,7 +374,10 @@ class RecordingCameraOverlay:
                 crop = pixbuf.new_subpixbuf(x, y, width, height)
             else:
                 crop = pixbuf
-            scaled = crop.scale_simple(240, 180, GdkPixbuf.InterpType.BILINEAR)
+            if self._full_size is not None:
+                scaled = self._cover(crop, self._full_size[0], self._full_size[1])
+            else:
+                scaled = crop.scale_simple(240, 180, GdkPixbuf.InterpType.BILINEAR)
             if scaled is not None:
                 self._image.set_from_pixbuf(scaled)
         except (GLib.Error, OSError):

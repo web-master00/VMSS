@@ -57,6 +57,22 @@ class CaptureBackendTests(unittest.TestCase):
         self.assertIn(":99", command)
         self.assertNotIn("pipe:0", command)
 
+    def test_camera_only_fills_the_screen_frame(self) -> None:
+        config = RecordConfig(
+            output_dir=Path("/tmp"),
+            include_screen=False,
+            include_camera=True,
+            include_mic=False,
+            include_system=False,
+            camera_device="/dev/video0",
+        )
+        with patch("screen_recorder.recorder.screen_size", return_value=(1920, 1080)):
+            command = Recorder()._build_command("ffmpeg", config, Path("/tmp/out.mp4"))
+        graph = command[command.index("-filter_complex") + 1]
+        self.assertNotIn("overlay=", graph)
+        self.assertIn("scale=1920:1080:force_original_aspect_ratio=increase", graph)
+        self.assertIn("crop=1920:1080[vout]", graph)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -146,6 +146,15 @@ class TeleprompterOverlay:
         if self._timer_id is None:
             self._timer_id = GLib.timeout_add(30, self._tick)
 
+    def lift(self) -> None:
+        """Keep the script above a full-screen camera view."""
+        if self._win is None or not self._win.get_visible():
+            return
+        self._win.set_keep_above(True)
+        window = self._win.get_window()
+        if window is not None:
+            window.raise_()
+
     def hide(self) -> None:
         if self._timer_id is not None:
             GLib.source_remove(self._timer_id)

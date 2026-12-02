@@ -695,7 +695,11 @@ class Recorder:
                 f"[bg][cam]overlay=W-w-{margin}:H-h-{margin}:format=auto:eof_action=repeat[vout]"
             )
         elif camera_i is not None:
-            filters.append(camera_filter(config.effect, camera_i, fps, "vout", pip=None))
+            filters.append(camera_filter(config.effect, camera_i, fps, "camfull", pip=None))
+            filters.append(
+                f"[camfull]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}[vout]"
+            )
         else:
             assert screen_i is not None
             filters.append(f"[{screen_i}:v]fps={fps},{mask_filter}format=yuv420p[vout]")
