@@ -78,7 +78,8 @@ class CaptureBackendTests(unittest.TestCase):
         self.assertNotIn("force_original_aspect_ratio=increase", graph)
         self.assertIn("1920x1080", command)
         self.assertIn("18", command)
-        self.assertNotIn("zerolatency", command)
+        self.assertIn("zerolatency", command)
+        self.assertIn("-atomic_writing", command)
 
     def test_the_sharpest_30fps_mjpeg_mode_is_chosen(self) -> None:
         listing = """

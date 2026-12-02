@@ -454,25 +454,41 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
     flow = _motion_from(gray_now, gray_prev)
     if flow is None:
         return previous
-    if flow.shape[1] != width or flow.shape[0] != height:
-        flow = cv2.resize(flow, (width, height), interpolation=cv2.INTER_LINEAR)
+    # A 1080p remap on every camera frame stalls the live view. The outline
+    # is carried at a smaller size, then brought back to the frame.
+    work_w, work_h = width, height
+    if long_side > 640:
+        scale = 640.0 / long_side
+        work_w = max(32, int(round(width * scale)))
+        work_h = max(32, int(round(height * scale)))
+    if flow.shape[1] != work_w or flow.shape[0] != work_h:
+        flow = cv2.resize(flow, (work_w, work_h), interpolation=cv2.INTER_LINEAR)
         flow = flow.copy()
-        flow[..., 0] *= width / float(small_w)
-        flow[..., 1] *= height / float(small_h)
+        flow[..., 0] *= work_w / float(small_w)
+        flow[..., 1] *= work_h / float(small_h)
     flow = np.clip(flow, -48.0, 48.0)
-    person = (previous >= 0.8).astype(np.uint8)
-    band = max(5, int(round(min(height, width) * 0.02)))
+    source = previous.astype(np.float32)
+    source_color = previous_color
+    current_color = color
+    if (work_w, work_h) != (width, height):
+        source = cv2.resize(source, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        if source_color is not None and source_color.shape[:2] == (height, width):
+            source_color = cv2.resize(source_color, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        if current_color is not None and current_color.shape[:2] == (height, width):
+            current_color = cv2.resize(current_color, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    person = (source >= 0.8).astype(np.uint8)
+    band = max(3, int(round(min(work_h, work_w) * 0.02)))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band * 2 + 1, band * 2 + 1))
     interior = cv2.erode(person, kernel)
     if int(interior.max()) > 0:
         body = cv2.GaussianBlur(flow, (0, 0), band * 2)
         flow = flow.copy()
         flow[interior.astype(bool)] = body[interior.astype(bool)]
-    grid_x, grid_y = np.meshgrid(np.arange(width), np.arange(height))
+    grid_x, grid_y = np.meshgrid(np.arange(work_w), np.arange(work_h))
     map_x = (grid_x + flow[..., 0]).astype(np.float32)
     map_y = (grid_y + flow[..., 1]).astype(np.float32)
     warped = cv2.remap(
-        previous.astype(np.float32),
+        source,
         map_x,
         map_y,
         cv2.INTER_LINEAR,
@@ -480,13 +496,13 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
         borderValue=0,
     )
     if (
-        previous_color is not None
-        and color is not None
-        and previous_color.shape[:2] == (height, width)
-        and color.shape[:2] == (height, width)
+        source_color is not None
+        and current_color is not None
+        and source_color.shape[:2] == (work_h, work_w)
+        and current_color.shape[:2] == (work_h, work_w)
     ):
         sampled = cv2.remap(
-            previous_color,
+            source_color,
             map_x,
             map_y,
             cv2.INTER_LINEAR,
@@ -494,12 +510,16 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
             borderValue=0,
         )
         diff = np.mean(
-            np.abs(sampled.astype(np.float32) - color.astype(np.float32)), axis=2
+            np.abs(sampled.astype(np.float32) - current_color.astype(np.float32)),
+            axis=2,
         )
         # Light and a soft rim stay. A sleeve left over the bright window does not.
         agree = np.clip((52.0 - diff) / 10.0, 0.0, 1.0).astype(np.float32)
         warped = warped * agree
-    return close_holes(warped)
+    warped = close_holes(warped)
+    if warped.shape[0] != height or warped.shape[1] != width:
+        warped = cv2.resize(warped, (width, height), interpolation=cv2.INTER_LINEAR)
+    return np.clip(warped, 0.0, 1.0).astype(np.float32)
 
 
 def hold_mask(current, previous, dt: float, motion: float = 0.0):  # noqa: ANN001, ANN202

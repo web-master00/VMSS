@@ -56,6 +56,8 @@ class ScreenPreviewStream:
                 "image2",
                 "-update",
                 "1",
+                "-atomic_writing",
+                "1",
                 str(self.output),
             ],
             stdin=subprocess.DEVNULL,

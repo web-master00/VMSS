@@ -149,7 +149,7 @@ class Recorder:
             raise
         summary = self._summarize_command(cmd, config)
         summary["timeline"] = self._timeline_plan(config)
-        encode = "x264 crf=23 veryfast zerolatency" if config.include_screen else "x264 crf=18 veryfast"
+        encode = "x264 crf=23 veryfast zerolatency" if config.include_screen else "x264 crf=18 veryfast zerolatency"
         summary["capture_profile"] = (
             "bounded queues audio=64/video=256 · fflags=nobuffer · "
             "pulse probe=32B/0s fragment=4096B · "
@@ -767,12 +767,13 @@ class Recorder:
         if audio_map:
             cmd += ["-map", audio_map]
 
-        # Screen capture stays fast and small. A camera-only file is the picture
-        # people watch, so it keeps more detail and is allowed normal frames.
+        # Screen capture stays small. A camera-only file keeps more detail.
+        # zerolatency on both stops the encoder from holding frames, which
+        # made the live preview jump.
         if config.include_screen:
             video_codec = ["-preset", "veryfast", "-tune", "zerolatency", "-crf", "23"]
         else:
-            video_codec = ["-preset", "veryfast", "-crf", "18"]
+            video_codec = ["-preset", "veryfast", "-tune", "zerolatency", "-crf", "18"]
         cmd += [
             # Shared t=0 for all streams (preserves relative A/V + PiP timing).
             "-avoid_negative_ts",
@@ -797,6 +798,8 @@ class Recorder:
             "-f",
             "image2",
             "-update",
+            "1",
+            "-atomic_writing",
             "1",
             "-q:v",
             "8",
