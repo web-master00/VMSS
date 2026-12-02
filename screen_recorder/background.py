@@ -349,11 +349,13 @@ def _motion_from(gray, previous_gray):  # noqa: ANN001, ANN202
     )
 
 
-def shift_mask(previous, previous_gray, gray):  # noqa: ANN001, ANN202
-    """Move the previous matte by the optical flow from the last frame to this one.
+def shift_mask(previous, previous_gray, gray, previous_color=None, color=None):  # noqa: ANN001, ANN202
+    """Move the previous matte onto this frame, then drop parts that no longer match.
 
-    The flow says where each current pixel came from. Sampling the old matte
-    there carries the cut with the person instead of leaving it behind.
+    The flow carries the cut with the person. A hand that has already moved
+    leaves a ghost wherever the flow fails, because the old silhouette is
+    still marked as a person. Comparing the color there with the current
+    picture removes that ghost: the window is not the blue sleeve anymore.
     """
     import numpy as np
 
@@ -384,7 +386,7 @@ def shift_mask(previous, previous_gray, gray):  # noqa: ANN001, ANN202
     grid_x, grid_y = np.meshgrid(np.arange(width), np.arange(height))
     map_x = (grid_x + flow[..., 0]).astype(np.float32)
     map_y = (grid_y + flow[..., 1]).astype(np.float32)
-    return cv2.remap(
+    warped = cv2.remap(
         previous.astype(np.float32),
         map_x,
         map_y,
@@ -392,6 +394,22 @@ def shift_mask(previous, previous_gray, gray):  # noqa: ANN001, ANN202
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
+    if previous_color is None or color is None:
+        return warped
+    if previous_color.shape[:2] != (height, width) or color.shape[:2] != (height, width):
+        return warped
+    sampled = cv2.remap(
+        previous_color,
+        map_x,
+        map_y,
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    diff = np.mean(np.abs(sampled.astype(np.float32) - color.astype(np.float32)), axis=2)
+    # A small mismatch is focus and light. A sleeve against the bright window is not.
+    agree = np.clip((40.0 - diff) / 20.0, 0.0, 1.0).astype(np.float32)
+    return warped * agree
 
 
 def hold_mask(current, previous, dt: float, motion: float = 0.0):  # noqa: ANN001, ANN202
@@ -602,7 +620,7 @@ class CameraFeed:
             # The matte takes longer than one camera frame. A second thread
             # keeps computing it while this loop writes every camera frame
             # with the newest finished matte, so the recording stays smooth.
-            shared: dict = {"frame": None, "mask": None, "gray": None}
+            shared: dict = {"frame": None, "mask": None, "gray": None, "base": None}
             shared_lock = threading.Lock()
 
             def _follow_camera() -> None:
@@ -621,6 +639,7 @@ class CameraFeed:
                     with shared_lock:
                         shared["mask"] = matte
                         shared["gray"] = gray
+                        shared["base"] = current
 
             follower = threading.Thread(
                 target=_follow_camera, name="vmss-camera-matte", daemon=True
@@ -638,11 +657,12 @@ class CameraFeed:
                         shared["frame"] = frame.copy()
                         matte = shared["mask"]
                         base_gray = shared["gray"]
+                        base = shared["base"]
                     if matte is None or matte.shape[:2] != frame.shape[:2]:
                         continue
                     if base_gray is not None and base_gray.shape[:2] == frame.shape[:2]:
                         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                        matte = shift_mask(matte, base_gray, gray)
+                        matte = shift_mask(matte, base_gray, gray, previous_color=base, color=frame)
                     try:
                         painted = blend(frame, matte, effect)
                     except SegmentationUnavailable:

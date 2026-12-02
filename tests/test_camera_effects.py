@@ -207,6 +207,27 @@ class BackgroundBlendTests(unittest.TestCase):
         followed = float(moved[10:30, 16:28].mean())
         self.assertGreater(followed, stayed)
 
+    def test_a_moved_hand_does_not_leave_a_ghost(self) -> None:
+        previous = np.zeros((40, 48), dtype=np.float32)
+        previous[10:30, 8:20] = 1.0
+        previous_gray = np.zeros((40, 48), dtype=np.uint8)
+        previous_gray[10:30, 8:20] = 80
+        gray = np.zeros((40, 48), dtype=np.uint8)
+        gray[10:30, 16:28] = 80
+        before = np.zeros((40, 48, 3), dtype=np.uint8)
+        before[10:30, 8:20] = (40, 30, 160)
+        after = np.zeros((40, 48, 3), dtype=np.uint8)
+        after[10:30, 16:28] = (40, 30, 160)
+        after[10:30, 8:16] = (230, 230, 230)
+        moved = shift_mask(
+            previous,
+            previous_gray,
+            gray,
+            previous_color=before,
+            color=after,
+        )
+        self.assertLess(float(moved[10:30, 8:14].mean()), 0.2)
+
     def test_the_mask_snaps_to_a_real_edge(self) -> None:
         frame = np.zeros((48, 48, 3), dtype=np.uint8)
         frame[:, 24:] = 255
