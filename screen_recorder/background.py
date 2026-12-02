@@ -8,9 +8,10 @@ effect downloads ONNX Runtime into the VMSS data folder.
 
 If that library is not available, the cut falls back to Google's
 MediaPipe selfie model (Apache-2.0). That mask is only a 256x256 guess,
-so it is closed up before use. Either mask is held across time (slow to
-let go while the picture is still, quick while the person moves), then
-snapped to the real edges of the frame.
+so it is closed up before use. The previous matte is shifted with the
+motion of the frame. A pixel the model is sure is room is dropped on
+that frame. Only the uncertain strip, mostly hair, stays soft and is
+held for a fraction of a second.
 """
 
 from __future__ import annotations
@@ -80,31 +81,23 @@ class _Segmenter:
                 small = solidify_mask(np.array(output[0, 0], dtype=np.float32))
             now = time.monotonic()
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            gray_small = cv2.resize(gray, (64, 36), interpolation=cv2.INTER_AREA)
+            gray_small = cv2.resize(
+                gray, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_AREA
+            )
             if self._prev_time is not None and now - self._prev_time > 1.5:
                 self._prev_mask = None
-            motion = 0.0
+                self._prev_gray = None
             dt = 1.0 / 30.0
-            if (
-                self._prev_gray is not None
-                and self._prev_gray.shape == gray_small.shape
-            ):
-                motion = float(
-                    np.mean(
-                        np.abs(
-                            gray_small.astype(np.float32)
-                            - self._prev_gray.astype(np.float32)
-                        )
-                    )
-                ) / 255.0
             if self._prev_time is not None:
                 dt = now - self._prev_time
-            held = hold_mask(small, self._prev_mask, motion, dt)
+            shifted = shift_mask(self._prev_mask, self._prev_gray, gray_small)
+            held = hold_mask(small, shifted, dt)
             self._prev_mask = held
             self._prev_gray = gray_small
             self._prev_time = now
             if self._kind == "matting":
-                return snap_mask_edges(held, frame, radius=2, eps=0.004)
+                snapped = snap_mask_edges(held, frame, radius=1, eps=0.002)
+                return commit_trimap(snapped)
             return snap_mask_edges(held, frame)
 
     def background_for(self, frame, effect: CameraEffect):  # noqa: ANN001
@@ -313,18 +306,23 @@ def _matting_alpha(session, frame):  # noqa: ANN001, ANN202
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
-def tighten_matte(mask):  # noqa: ANN001, ANN202
-    """Make the body opaque and the room empty, and leave the hair band soft.
+def commit_trimap(mask, room: float = 0.32, person: float = 0.52):  # noqa: ANN001, ANN202
+    """Make a sure body solid and a sure room empty. Leave the hair strip soft.
 
-    A soft value on the jacket is what lets text and the old room show
-    through the person. Hair sits between the two cutoffs, so it stays soft.
+    The two cutoffs are the trimap from closed-form matting: only the
+    unknown band between them is allowed to stay translucent.
     """
     import numpy as np
 
     values = np.clip(mask, 0.0, 1.0).astype(np.float32)
-    values[values >= 0.82] = 1.0
-    values[values <= 0.05] = 0.0
+    values[values <= room] = 0.0
+    values[values >= person] = 1.0
     return values
+
+
+def tighten_matte(mask):  # noqa: ANN001, ANN202
+    """Trimap used on the network matte before it is tracked across frames."""
+    return commit_trimap(mask)
 
 
 def _boost_contrast(frame):  # noqa: ANN001, ANN202
@@ -352,33 +350,75 @@ def solidify_mask(mask):  # noqa: ANN001, ANN202
     return np.clip(grown, 0.0, 1.0).astype(np.float32)
 
 
-def _time_constants(motion: float) -> tuple[float, float]:
-    """Return appear and disappear time constants in seconds.
+_FLOW = None
 
-    A still picture lets go of the person slowly, so a shoulder that the
-    model drops for part of a second stays put. Real movement lets go quickly,
-    so the outline does not trail behind.
+
+def _motion_from(gray, previous_gray):  # noqa: ANN001, ANN202
+    """Dense flow from this frame back to the previous one."""
+    global _FLOW
+    cv2 = _cv2()
+    if hasattr(cv2, "DISOpticalFlow_create"):
+        if _FLOW is None:
+            _FLOW = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+        return _FLOW.calc(gray, previous_gray, None)
+    return cv2.calcOpticalFlowFarneback(
+        gray, previous_gray, None, 0.5, 3, 21, 3, 5, 1.1, 0
+    )
+
+
+def shift_mask(previous, previous_gray, gray):  # noqa: ANN001, ANN202
+    """Move the previous matte by the optical flow from the last frame to this one.
+
+    The flow says where each current pixel came from. Sampling the old matte
+    there carries the cut with the person instead of leaving it behind.
     """
-    span = (motion - 0.012) / (0.09 - 0.012)
-    span = min(1.0, max(0.0, span))
-    span = span * span * (3.0 - 2.0 * span)
-    disappear = 0.90 + span * (0.04 - 0.90)
-    return 0.028, disappear
-
-
-def hold_mask(current, previous, motion: float, dt: float):  # noqa: ANN001, ANN202
-    """Blend this frame's mask with the last one. New person appears quickly."""
     import numpy as np
 
+    if previous is None or previous_gray is None or gray is None:
+        return previous
+    if previous_gray.shape != gray.shape or previous.shape != gray.shape:
+        return previous
+    cv2 = _cv2()
+    flow = _motion_from(gray, previous_gray)
+    if flow is None:
+        return previous
+    flow = np.clip(flow, -24.0, 24.0)
+    height, width = previous.shape
+    grid_x, grid_y = np.meshgrid(np.arange(width), np.arange(height))
+    map_x = (grid_x + flow[..., 0]).astype(np.float32)
+    map_y = (grid_y + flow[..., 1]).astype(np.float32)
+    return cv2.remap(
+        previous.astype(np.float32),
+        map_x,
+        map_y,
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+
+
+def hold_mask(current, previous, dt: float, motion: float = 0.0):  # noqa: ANN001, ANN202
+    """Follow this frame. Sure room is dropped now. The hair strip eases over.
+
+    `motion` is unused. A moving person is handled by shifting the previous
+    matte first, then trusting a confident room pixel immediately.
+    """
+    import numpy as np
+
+    del motion
     current = np.clip(current, 0.0, 1.0).astype(np.float32)
     if previous is None or getattr(previous, "shape", None) != current.shape:
         return current.copy()
     dt = min(max(float(dt), 0.0), 0.4)
-    appear_tau, disappear_tau = _time_constants(float(motion))
     previous = previous.astype(np.float32)
-    tau = np.where(current >= previous, appear_tau, disappear_tau).astype(np.float32)
+    # Body locks on quickly. The unknown band, where hair lives, takes about
+    # a tenth of a second. Anything the model calls room replaces the old cut.
+    person_tau = 0.03
+    band_tau = 0.12
+    tau = np.where(current >= 0.52, person_tau, band_tau).astype(np.float32)
     alpha = (1.0 - np.exp(-dt / tau)).astype(np.float32)
     mixed = previous + alpha * (current - previous)
+    mixed = np.where(current <= 0.32, current, mixed)
     return np.clip(mixed, 0.0, 1.0).astype(np.float32)
 
 

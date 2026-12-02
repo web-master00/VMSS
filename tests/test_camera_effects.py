@@ -16,6 +16,7 @@ from screen_recorder.background import (
     ensure_segmenter,
     hold_mask,
     matting_input_size,
+    shift_mask,
     snap_mask_edges,
     solidify_mask,
     tighten_matte,
@@ -174,7 +175,7 @@ class BackgroundBlendTests(unittest.TestCase):
         self.assertEqual(float(tight[0, 0]), 0.0)
         self.assertEqual(float(tight[1, 0]), 1.0)
         self.assertAlmostEqual(float(tight[0, 1]), 0.4, places=5)
-        self.assertAlmostEqual(float(tight[1, 1]), 0.7, places=5)
+        self.assertEqual(float(tight[1, 1]), 1.0)
 
     def test_a_hole_in_the_person_is_filled(self) -> None:
         mask = np.ones((32, 32), dtype=np.float32)
@@ -182,21 +183,34 @@ class BackgroundBlendTests(unittest.TestCase):
         solid = solidify_mask(mask)
         self.assertGreater(float(solid[16, 16]), 0.8)
 
-    def test_a_still_shoulder_stays_through_a_dropout(self) -> None:
-        high = np.full((4, 4), 0.85, dtype=np.float32)
-        low = np.full((4, 4), 0.15, dtype=np.float32)
-        held = high
-        for _ in range(15):
-            held = hold_mask(low, held, motion=0.0, dt=1.0 / 30.0)
-        self.assertGreater(float(held[0, 0]), 0.5)
+    def test_sure_room_drops_the_old_cut_immediately(self) -> None:
+        high = np.full((4, 4), 1.0, dtype=np.float32)
+        room = np.full((4, 4), 0.05, dtype=np.float32)
+        held = hold_mask(room, high, dt=1.0 / 30.0)
+        self.assertLess(float(held[0, 0]), 0.1)
 
-    def test_movement_lets_the_mask_go(self) -> None:
-        high = np.full((4, 4), 0.85, dtype=np.float32)
-        low = np.full((4, 4), 0.15, dtype=np.float32)
+    def test_the_hair_strip_eases_instead_of_sticking(self) -> None:
+        high = np.full((4, 4), 0.9, dtype=np.float32)
+        hair = np.full((4, 4), 0.4, dtype=np.float32)
         held = high
-        for _ in range(4):
-            held = hold_mask(low, held, motion=0.2, dt=1.0 / 30.0)
-        self.assertLess(float(held[0, 0]), 0.35)
+        for _ in range(2):
+            held = hold_mask(hair, held, dt=1.0 / 30.0)
+        self.assertGreater(float(held[0, 0]), 0.6)
+        for _ in range(10):
+            held = hold_mask(hair, held, dt=1.0 / 30.0)
+        self.assertLess(float(held[0, 0]), 0.5)
+
+    def test_the_previous_cut_follows_motion(self) -> None:
+        previous = np.zeros((40, 48), dtype=np.float32)
+        previous[10:30, 8:20] = 1.0
+        previous_gray = np.zeros((40, 48), dtype=np.uint8)
+        previous_gray[10:30, 8:20] = 220
+        gray = np.zeros((40, 48), dtype=np.uint8)
+        gray[10:30, 16:28] = 220
+        moved = shift_mask(previous, previous_gray, gray)
+        stayed = float(moved[10:30, 8:14].mean())
+        followed = float(moved[10:30, 16:28].mean())
+        self.assertGreater(followed, stayed)
 
     def test_the_mask_snaps_to_a_real_edge(self) -> None:
         frame = np.zeros((48, 48, 3), dtype=np.uint8)
