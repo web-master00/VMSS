@@ -9,6 +9,7 @@ from pathlib import Path
 
 SHAPES = ("full", "landscape", "reel", "square", "round")
 BACKGROUNDS = ("off", "blur", "color", "image")
+QUALITIES = ("auto", "performance", "high")
 DEFAULT_BACKGROUND_COLOR = "#241430"
 LOOK_PATH = Path.home() / ".local" / "share" / "vmss" / "camera-look.json"
 BACKGROUND_DIR = Path.home() / ".local" / "share" / "vmss" / "backgrounds"
@@ -50,6 +51,7 @@ class CameraEffect:
     background: str = "off"
     background_color: str = DEFAULT_BACKGROUND_COLOR
     background_image: str | None = None
+    quality: str = "auto"
 
     @classmethod
     def from_payload(cls, payload: dict) -> CameraEffect:
@@ -63,6 +65,7 @@ class CameraEffect:
             background=_choice(payload, "background", BACKGROUNDS, "off"),
             background_color=color,
             background_image=image or None,
+            quality=_choice(payload, "quality", QUALITIES, "auto"),
         )
 
     @property
@@ -91,6 +94,8 @@ class CameraEffect:
             parts.append("room-color")
         elif self.background == "image":
             parts.append("room-image")
+        if self.needs_segmentation:
+            parts.append(self.quality)
         return ", ".join(parts) if parts else "plain"
 
     def bgr(self) -> tuple[int, int, int]:
@@ -120,6 +125,7 @@ def save_look(effect: CameraEffect, path: Path = LOOK_PATH) -> None:
         "background": effect.background,
         "background_color": effect.background_color,
         "background_image": effect.background_image or "",
+        "quality": effect.quality,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
@@ -153,6 +159,7 @@ def _look_payload(effect: CameraEffect) -> dict:
         "background": effect.background,
         "background_color": effect.background_color,
         "background_image": effect.background_image or "",
+        "quality": effect.quality,
     }
 
 

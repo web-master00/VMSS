@@ -6,11 +6,12 @@ outline stay soft. That is the same kind of cut video-call apps use.
 OpenCV on Ubuntu cannot run this network, so the first background
 effect downloads ONNX Runtime into the VMSS data folder.
 
-If that library is not available, the cut falls back to Google's
-MediaPipe selfie model (Apache-2.0). A frame is composited only with the
-matte computed from that same frame. Hair keeps a partial weight. The
-old room color is removed from those partial pixels before the new
-background is painted. A still edge is eased; a real move is not.
+If that library is not available, or it is too slow to keep up with the
+camera, the cut uses Google's MediaPipe selfie model (Apache-2.0). Each
+frame is composited only with the matte from that same frame. The edge
+is fitted on a small matte and scaled up once. A still edge is eased; a
+real move is not. The recording reports how many of those frames were
+actually processed.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from .effects import CameraEffect, preview_filter
@@ -42,6 +44,10 @@ _PROVIDER_ORDER = (
     "CoreMLExecutionProvider",
     "CPUExecutionProvider",
 )
+# A 30 fps frame is 33 ms. Stay under that when a model can. High quality may
+# spend a little more, and then only when the result still moves smoothly.
+_FRAME_BUDGET_MS = 34.0
+_DETAIL_BUDGET_MS = 42.0
 _RUNTIME_VERSION = "1.23.2"
 _RUNTIME_DIR = Path.home() / ".local" / "share" / "vmss" / "runtime"
 _OPENCV_HINT = (
@@ -63,6 +69,8 @@ class _Segmenter:
         self._image = None
         self._color_key: tuple | None = None
         self._color_image = None
+        self._sessions: dict | None = None
+        self._choice: dict = {}
         self._prev_mask = None
         self._prev_gray = None
         self._prev_time: float | None = None
@@ -81,23 +89,78 @@ class _Segmenter:
     def mask(self, frame):  # noqa: ANN001
         with self._lock:
             self._load()
-            cv2 = _cv2()
-            if self._session is not None:
-                alpha = _matting_alpha(self._session, frame)
-            else:
-                boosted = _boost_contrast(frame)
-                blob = cv2.dnn.blobFromImage(
-                    boosted, 1.0 / 255.0, (256, 256), swapRB=True
-                )
-                self._net.setInput(blob)
-                output = self._net.forward()
-                alpha = output[0, 0].astype("float32")
-            full = cv2.resize(
-                alpha,
-                (frame.shape[1], frame.shape[0]),
-                interpolation=cv2.INTER_LINEAR,
+            alpha = self._infer_unlocked(frame, self._fallback_profile())
+        full, _small = prepare_alpha(alpha, frame, None, refine=False)
+        return full
+
+    def _fallback_profile(self) -> CutProfile:
+        if self._sessions:
+            provider = next(iter(self._sessions))
+            return CutProfile("modnet", provider, False, 0.0)
+        return CutProfile("selfie", "opencv-dnn", False, 0.0)
+
+    def infer(self, frame, profile: CutProfile):  # noqa: ANN001, ANN202
+        with self._lock:
+            self._load()
+            return self._infer_unlocked(frame, profile)
+
+    def _infer_unlocked(self, frame, profile: CutProfile):  # noqa: ANN001, ANN202
+        if profile.model == "modnet" and self._sessions:
+            session = self._sessions.get(profile.provider) or next(iter(self._sessions.values()))
+            return _matting_alpha(session, frame)
+        if self._net is None:
+            raise SegmentationUnavailable(
+                "No background model is available. Reinstall VMSS from the repository."
             )
-            return fit_matte(full, frame)
+        cv2 = _cv2()
+        blob = cv2.dnn.blobFromImage(frame, 1.0 / 255.0, (256, 256), swapRB=True)
+        self._net.setInput(blob)
+        return self._net.forward()[0, 0].astype("float32")
+
+    def choose(self, frame, mode: str, background: str = "color") -> CutProfile:  # noqa: ANN001
+        """Time the models that actually run here, then keep a sustainable one."""
+        key = (mode, background, frame.shape[0], frame.shape[1])
+        cached = self._choice.get(key)
+        if cached is not None:
+            return cached
+        with self._lock:
+            self._load()
+            measurements = self._measure_unlocked(frame, background)
+        if not measurements:
+            raise SegmentationUnavailable(
+                "No background model is available. Reinstall VMSS from the repository."
+            )
+        chosen = pick_profile(measurements, mode)
+        self._choice[key] = chosen
+        summary = "; ".join(
+            f"{item.model}/{item.provider} refine={int(item.refine)} {item.p50_ms:.0f}ms"
+            for item in measurements
+        )
+        detail = (
+            f"chose {chosen.model}/{chosen.provider} refine={int(chosen.refine)} "
+            f"{chosen.p50_ms:.0f}ms mode={mode}"
+        )
+        modnet_measured = any(item.model == "modnet" for item in measurements)
+        if mode == "high" and modnet_measured and chosen.model != "modnet":
+            log(
+                "warn",
+                "High quality portrait matting is too slow to keep the recording smooth. Using the faster cut.",
+                detail,
+            )
+        elif mode == "high" and chosen.p50_ms > _DETAIL_BUDGET_MS:
+            log(
+                "warn",
+                "High quality cannot keep a smooth recording on this computer. Using the faster cut.",
+                detail,
+            )
+        elif mode != "performance" and chosen.p50_ms > _FRAME_BUDGET_MS:
+            log(
+                "warn",
+                "This computer cannot cut every camera frame at 30 fps. Using the fastest cut.",
+                detail,
+            )
+        log("info", "Background cut measured", f"{summary} | {detail}")
+        return chosen
 
     def background_for(self, frame, effect: CameraEffect):  # noqa: ANN001
         cv2 = _cv2()
@@ -140,66 +203,94 @@ class _Segmenter:
     def _load(self) -> None:
         if self._kind:
             return
-        if MATTING_PATH.is_file():
-            runtime = _import_onnxruntime()
-            if runtime is not None:
-                cpus = os.cpu_count() or 4
-                intra = 2 if cpus <= 4 else 4
-                os.environ.setdefault("OMP_NUM_THREADS", str(intra))
-                providers = select_providers(runtime.get_available_providers())
-                try:
-                    self._session = _open_session(runtime, providers, intra)
-                except Exception as exc:  # noqa: BLE001
-                    if providers != ["CPUExecutionProvider"]:
-                        log(
-                            "warn",
-                            "Hardware matting failed. Using the CPU.",
-                            str(exc) or exc.__class__.__name__,
-                        )
-                        try:
-                            self._session = _open_session(
-                                runtime, ["CPUExecutionProvider"], intra
-                            )
-                        except Exception as cpu_exc:  # noqa: BLE001
-                            self._session = None
-                            log(
-                                "warn",
-                                "The sharper background cut failed to start. Using the basic cut.",
-                                str(cpu_exc) or cpu_exc.__class__.__name__,
-                            )
-                    else:
-                        self._session = None
-                        log(
-                            "warn",
-                            "The sharper background cut failed to start. Using the basic cut.",
-                            str(exc) or exc.__class__.__name__,
-                        )
-                if self._session is not None:
-                    active = list(self._session.get_providers())
-                    self._kind = "matting"
-                    _warm_matting_session(self._session)
-                    log(
-                        "info",
-                        "Background cut is using portrait matting.",
-                        f"provider={active[0] if active else 'unknown'} threads={intra}",
-                    )
-                    return
-        cv2 = _cv2()
-        if not MODEL_PATH.is_file():
+        intra, cv_threads = _thread_budget()
+        _cv2().setNumThreads(cv_threads)
+        os.environ.setdefault("OMP_NUM_THREADS", str(intra))
+        self._sessions = {}
+        self._load_modnet(intra)
+        self._load_selfie()
+        if not self._sessions and self._net is None:
             raise SegmentationUnavailable(
                 "Person segmentation model is missing "
                 f"({MODEL_PATH.name}). Reinstall VMSS from the repository."
             )
+        self._kind = "ready"
+
+    def _load_modnet(self, intra: int) -> None:
+        if not MATTING_PATH.is_file():
+            return
+        runtime = _import_onnxruntime()
+        if runtime is None:
+            log(
+                "info",
+                "Portrait matting is not installed. Using the real-time person mask.",
+                "",
+            )
+            return
+        for name in select_providers(list(runtime.get_available_providers())):
+            try:
+                session = _open_session(runtime, [name], intra)
+                active = list(session.get_providers())
+                if not active or active[0] != name:
+                    used = active[0] if active else "nothing"
+                    log(
+                        "warn",
+                        f"{name} did not run the portrait model.",
+                        f"The session used {used}.",
+                    )
+                    continue
+                _warm_matting_session(session)
+            except Exception as exc:  # noqa: BLE001
+                log(
+                    "warn",
+                    f"{name} did not run the portrait model.",
+                    str(exc) or exc.__class__.__name__,
+                )
+                continue
+            self._sessions[name] = session
+            self._session = session
+            log("info", "Portrait matting can run.", f"provider={name} threads={intra}")
+
+    def _load_selfie(self) -> None:
+        if self._net is not None or not MODEL_PATH.is_file():
+            return
+        cv2 = _cv2()
         net = cv2.dnn.readNet(str(MODEL_PATH))
         net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
         net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
         self._net = net
-        self._kind = "selfie"
-        log(
-            "info",
-            "Background cut is using the basic person mask.",
-            "The sharper matting library was not available.",
-        )
+        log("info", "Real-time person mask is ready.", "opencv-dnn")
+
+    def _measure_unlocked(self, frame, background: str) -> list[CutProfile]:  # noqa: ANN001
+        import numpy as np
+
+        runners: list[tuple[str, str]] = []
+        if self._net is not None:
+            runners.append(("selfie", "opencv-dnn"))
+        for name in self._sessions or {}:
+            runners.append(("modnet", name))
+        found: list[CutProfile] = []
+        blank = np.zeros_like(frame)
+        for model, provider in runners:
+            for refine in (False, True):
+                profile = CutProfile(model, provider, refine, 0.0)
+                times: list[float] = []
+                previous = None
+                for _ in range(4):
+                    started = time.perf_counter()
+                    alpha = self._infer_unlocked(frame, profile)
+                    alpha, previous = prepare_alpha(alpha, frame, previous, refine)
+                    if background == "blur":
+                        plate = room_blur(frame, alpha, max(14.0, frame.shape[1] / 28.0))
+                    else:
+                        plate = blank
+                    compose_bgr(frame, plate, alpha)
+                    times.append((time.perf_counter() - started) * 1000.0)
+                samples = sorted(times[1:])
+                found.append(
+                    CutProfile(model, provider, refine, samples[len(samples) // 2])
+                )
+        return found
 
 
 _SEGMENTER = _Segmenter()
@@ -211,6 +302,38 @@ def ensure_segmenter() -> None:
 
 def reset_segmenter() -> None:
     _SEGMENTER.reset()
+
+
+@dataclass(frozen=True)
+class CutProfile:
+    """One measured way to cut a frame. The recording keeps one of these."""
+
+    model: str
+    provider: str
+    refine: bool
+    p50_ms: float
+
+
+def _thread_budget() -> tuple[int, int]:
+    """ONNX threads, then OpenCV threads. The two do not share the whole CPU."""
+    cpus = os.cpu_count() or 4
+    intra = 2 if cpus <= 4 else 4
+    opencv_threads = 1 if cpus <= 4 else 2
+    return intra, opencv_threads
+
+
+def pick_profile(measurements: list[CutProfile], mode: str) -> CutProfile:
+    """Prefer a sharper cut only while it still finishes inside the frame budget."""
+    if not measurements:
+        raise SegmentationUnavailable("No background model could be measured.")
+    fastest = min(measurements, key=lambda item: (item.p50_ms, int(item.refine)))
+    if mode == "performance":
+        return fastest
+    budget = _DETAIL_BUDGET_MS if mode == "high" else _FRAME_BUDGET_MS
+    within = [item for item in measurements if item.p50_ms <= budget]
+    if not within:
+        return fastest
+    return max(within, key=lambda item: (item.model == "modnet", item.refine, -item.p50_ms))
 
 
 def select_providers(available: list[str]) -> list[str]:
@@ -802,28 +925,129 @@ def privacy_frame(shape, effect: CameraEffect):  # noqa: ANN001, ANN202
     return canvas
 
 
-def blend(frame, mask, effect: CameraEffect):  # noqa: ANN001, ANN202
-    """Composite a decontaminated foreground over the new background."""
+def prepare_alpha(alpha, frame, previous, refine: bool):  # noqa: ANN001, ANN202
+    """Fit the edge on a small matte, then scale it once to the camera frame.
+
+    The full-size guided filter and the full-size blend were the 0.1.10
+    regression: together they left about four new pictures per second.
+    Confident pixels keep the network value. Stabilizing happens at the
+    small size, so a moved hand is dropped before the matte is enlarged.
+    """
     import numpy as np
 
-    alpha = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    cv2 = _cv2()
+    height, width = frame.shape[:2]
+    long_side = max(height, width, 1)
+    if long_side > 320:
+        scale = 320.0 / long_side
+        small_w = max(32, int(round(width * scale)))
+        small_h = max(32, int(round(height * scale)))
+    else:
+        small_w, small_h = width, height
+    src = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+    if src.shape[:2] != (small_h, small_w):
+        src = cv2.resize(src, (small_w, small_h), interpolation=cv2.INTER_LINEAR)
+    if refine:
+        guide = cv2.cvtColor(
+            cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2GRAY,
+        ).astype(np.float32) * np.float32(1.0 / 255.0)
+        guided = np.clip(_guided_filter(guide, src, 2, 0.01), 0.0, 1.0)
+        uncertainty = np.clip(1.0 - np.abs(src - 0.5) * 2.0, 0.0, 1.0)
+        src = guided * uncertainty + src * (1.0 - uncertainty)
+    src = stabilize_matte(src, previous)
+    if src.shape[:2] != (height, width):
+        full = cv2.resize(src, (width, height), interpolation=cv2.INTER_LINEAR)
+    else:
+        full = src
+    return np.clip(full, 0.0, 1.0).astype(np.float32), src
+
+
+def compose_bgr(foreground, background, alpha):  # noqa: ANN001, ANN202
+    """Full-resolution composite in 8-bit. Opaque pixels stay the camera pixel."""
+    import numpy as np
+
+    cv2 = _cv2()
+    coverage = np.clip(np.round(np.asarray(alpha) * 255.0), 0, 255).astype(np.uint8)
+    color = cv2.cvtColor(coverage, cv2.COLOR_GRAY2BGR)
+    person = cv2.multiply(foreground, color, scale=1.0 / 255.0)
+    room = cv2.multiply(background, cv2.bitwise_not(color), scale=1.0 / 255.0)
+    return cv2.add(person, room)
+
+
+def room_blur(frame, alpha, sigma: float):  # noqa: ANN001, ANN202
+    """Blur the room at a low resolution so the person does not tint it."""
+    import numpy as np
+
+    cv2 = _cv2()
+    height, width = frame.shape[:2]
+    long_side = max(height, width, 1)
+    if long_side > 240:
+        scale = 240.0 / long_side
+        small = (
+            max(32, int(round(width * scale))),
+            max(32, int(round(height * scale))),
+        )
+        image = cv2.resize(frame, small, interpolation=cv2.INTER_AREA)
+        small_alpha = cv2.resize(alpha, small, interpolation=cv2.INTER_AREA)
+        small_sigma = max(2.0, sigma * scale)
+    else:
+        image = frame
+        small_alpha = alpha
+        small_sigma = sigma
+    room = np.clip(1.0 - small_alpha, 0.0, 1.0).astype(np.float32)
+    numerator = cv2.GaussianBlur(image.astype(np.float32) * room[..., None], (0, 0), small_sigma)
+    denominator = cv2.GaussianBlur(room, (0, 0), small_sigma)
+    blurred = numerator / np.maximum(denominator[..., None], 1e-3)
+    blurred = np.clip(blurred, 0.0, 255.0).astype(np.uint8)
+    if blurred.shape[:2] != (height, width):
+        blurred = cv2.resize(blurred, (width, height), interpolation=cv2.INTER_LINEAR)
+    return blurred
+
+
+def paint_frame(frame, effect: CameraEffect, profile: CutProfile, previous):  # noqa: ANN001, ANN202
+    """Cut and composite `frame` with `profile`. Returns the picture and the small matte."""
+    started = time.perf_counter()
+    alpha = _SEGMENTER.infer(frame, profile)
+    infer_ms = (time.perf_counter() - started) * 1000.0
+    composed = time.perf_counter()
+    full, small = prepare_alpha(alpha, frame, previous, profile.refine)
     if effect.background == "blur":
         sigma = max(14.0, frame.shape[1] / 28.0)
-        background = _masked_blur(frame, alpha, sigma)
+        background = room_blur(frame, full, sigma)
     else:
         background = _SEGMENTER.background_for(frame, effect)
         if background.shape[:2] != frame.shape[:2]:
             background = _cover(background, frame.shape[1], frame.shape[0])
-    foreground = _decontaminate(frame, alpha)
-    weight = alpha[..., None]
-    mixed = foreground * weight + background.astype(np.float32) * (1.0 - weight)
-    return np.clip(mixed, 0, 255).astype(np.uint8)
+    painted = compose_bgr(frame, background, full)
+    compose_ms = (time.perf_counter() - composed) * 1000.0
+    return painted, small, infer_ms, compose_ms
+
+
+def blend(frame, mask, effect: CameraEffect):  # noqa: ANN001, ANN202
+    """Composite `frame` over a new background. `mask` is 0..1, person = high."""
+    import numpy as np
+
+    alpha = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    if alpha.shape[:2] != frame.shape[:2]:
+        cv2 = _cv2()
+        alpha = cv2.resize(alpha, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_LINEAR)
+    if effect.background == "blur":
+        sigma = max(14.0, frame.shape[1] / 28.0)
+        background = room_blur(frame, alpha, sigma)
+    else:
+        background = _SEGMENTER.background_for(frame, effect)
+        if background.shape[:2] != frame.shape[:2]:
+            background = _cover(background, frame.shape[1], frame.shape[0])
+    return compose_bgr(frame, background, alpha)
 
 
 def composite_frame(frame, effect: CameraEffect):  # noqa: ANN001, ANN202
     if not effect.needs_segmentation:
         return frame
-    return blend(frame, _SEGMENTER.mask(frame), effect)
+    profile = _SEGMENTER.choose(frame, effect.quality, effect.background)
+    painted, _small, _infer_ms, _compose_ms = paint_frame(frame, effect, profile, None)
+    return painted
 
 
 def apply_preview(path: Path, effect: CameraEffect) -> Path:
@@ -959,7 +1183,7 @@ class CameraFeed:
                 f"fps={cap.get(cv2.CAP_PROP_FPS):.2f} format={fourcc_name!r}",
             )
             self._ready.set()
-            slot: dict = {"item": None}
+            slot: dict = {"item": None, "dropped": 0}
             slot_lock = threading.Lock()
             slot_ready = threading.Event()
 
@@ -975,32 +1199,38 @@ class CameraFeed:
                     item = (frame_id, time.monotonic_ns(), frame)
                     frame_id += 1
                     with slot_lock:
+                        if slot["item"] is not None:
+                            slot["dropped"] += 1
                         slot["item"] = item
                         slot_ready.set()
 
             capture = threading.Thread(target=_capture, name="vmss-camera-capture", daemon=True)
             capture.start()
             previous = None
+            profile: CutProfile | None = None
             failures = 0
             origin_mono: float | None = None
             origin_ts: int | None = None
-            stats = {"out": 0, "infer_ms": []}
+            stats = {"out": 0, "dropped": 0, "infer_ms": [], "compose_ms": []}
             last_log = time.monotonic()
             while not self._stop.is_set():
                 if not slot_ready.wait(0.2):
                     continue
                 with slot_lock:
                     item = slot["item"]
+                    dropped_now = slot["dropped"]
                     slot["item"] = None
+                    slot["dropped"] = 0
                     slot_ready.clear()
                 if item is None:
                     continue
                 _frame_id, timestamp_ns, frame = item
                 try:
-                    started = time.perf_counter()
-                    alpha = stabilize_matte(_SEGMENTER.mask(frame), previous)
-                    painted = blend(frame, alpha, effect)
-                    infer_ms = (time.perf_counter() - started) * 1000.0
+                    if profile is None:
+                        profile = _SEGMENTER.choose(frame, effect.quality, effect.background)
+                    painted, previous, infer_ms, compose_ms = paint_frame(
+                        frame, effect, profile, previous
+                    )
                 except Exception as exc:  # noqa: BLE001
                     failures += 1
                     message = str(exc) or exc.__class__.__name__
@@ -1014,7 +1244,6 @@ class CameraFeed:
                     self._write_all(np_bytes(privacy_frame(frame.shape, effect)))
                     break
                 failures = 0
-                previous = alpha
                 self._pace(origin_mono, origin_ts, timestamp_ns)
                 if origin_mono is None:
                     origin_mono = time.monotonic()
@@ -1022,18 +1251,28 @@ class CameraFeed:
                 if self._stop.is_set() or not self._write_all(np_bytes(painted)):
                     break
                 stats["out"] += 1
+                stats["dropped"] += dropped_now
                 stats["infer_ms"].append(infer_ms)
+                stats["compose_ms"].append(compose_ms)
                 now = time.monotonic()
                 if now - last_log >= 5.0 and stats["infer_ms"]:
-                    samples = sorted(stats["infer_ms"])
-                    mid = samples[len(samples) // 2]
-                    high = samples[min(len(samples) - 1, int(len(samples) * 0.95))]
+                    elapsed = now - last_log
+                    infer_samples = sorted(stats["infer_ms"])
+                    compose_samples = sorted(stats["compose_ms"])
+                    genuine = stats["out"] / elapsed if elapsed else 0.0
                     log(
                         "info",
                         "Background timing",
-                        f"processed={stats['out']} infer_p50_ms={mid:.0f} infer_p95_ms={high:.0f}",
+                        (
+                            f"genuine_fps={genuine:.1f} processed={stats['out']} "
+                            f"dropped={stats['dropped']} "
+                            f"model={profile.model if profile else '-'} "
+                            f"provider={profile.provider if profile else '-'} "
+                            f"infer_p50_ms={infer_samples[len(infer_samples) // 2]:.0f} "
+                            f"compose_p50_ms={compose_samples[len(compose_samples) // 2]:.0f}"
+                        ),
                     )
-                    stats = {"out": 0, "infer_ms": []}
+                    stats = {"out": 0, "dropped": 0, "infer_ms": [], "compose_ms": []}
                     last_log = now
         except Exception as exc:  # noqa: BLE001
             self._error = str(exc) or exc.__class__.__name__

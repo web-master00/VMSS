@@ -42,6 +42,7 @@ const state = {
     background: "off",
     color: "#241430",
     image: "",
+    quality: "auto",
   },
   calibrationTake: false,
   currentView: "sources",
@@ -719,6 +720,7 @@ function cameraEffectPayload() {
     background: state.look.background,
     background_color: state.look.color,
     background_image: state.look.image,
+    quality: state.look.quality || "auto",
   };
 }
 
@@ -733,6 +735,11 @@ function renderLook() {
   document.querySelectorAll("#bgChips .chip").forEach((chip) => {
     chip.setAttribute("aria-pressed", chip.dataset.bg === state.look.background ? "true" : "false");
   });
+  document.querySelectorAll("#qualityChips .chip").forEach((chip) => {
+    chip.setAttribute("aria-pressed", chip.dataset.quality === (state.look.quality || "auto") ? "true" : "false");
+  });
+  const qualityRow = $("qualityRow");
+  if (qualityRow) qualityRow.hidden = state.look.background === "off";
   const colorRow = $("bgColorRow");
   const imageRow = $("bgImageRow");
   if (colorRow) colorRow.hidden = state.look.background !== "color";
@@ -829,6 +836,7 @@ window.nexus = {
     state.look.background = look.background || "off";
     state.look.color = look.background_color || "#241430";
     state.look.image = look.background_image || "";
+    state.look.quality = look.quality || "auto";
     renderLook();
     syncCameraPreview();
   },
@@ -1183,6 +1191,15 @@ document.querySelectorAll("#bgChips .chip").forEach((chip) => {
       bridge("browse_background");
       return;
     }
+    renderLook();
+    syncCameraPreview();
+    saveLook();
+  });
+});
+document.querySelectorAll("#qualityChips .chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    if (chip.disabled) return;
+    state.look.quality = chip.dataset.quality || "auto";
     renderLook();
     syncCameraPreview();
     saveLook();

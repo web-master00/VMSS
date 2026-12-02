@@ -13,12 +13,14 @@ from screen_recorder.background import (
     MODEL_PATH,
     SegmentationUnavailable,
     CameraFeed,
+    CutProfile,
     blend,
     ensure_segmenter,
     close_holes,
     ease_outline,
     hold_mask,
     matting_input_size,
+    pick_profile,
     shift_mask,
     fit_matte,
     privacy_frame,
@@ -48,6 +50,13 @@ class CameraEffectTests(unittest.TestCase):
         self.assertEqual(effect.shape, "full")
         self.assertEqual(effect.background, "off")
         self.assertEqual(effect.background_color, "#241430")
+        self.assertEqual(effect.quality, "auto")
+
+    def test_quality_choice_is_kept(self) -> None:
+        effect = CameraEffect.from_payload({"quality": "high", "background": "color"})
+        self.assertEqual(effect.quality, "high")
+        effect = CameraEffect.from_payload({"quality": "cinematic"})
+        self.assertEqual(effect.quality, "auto")
 
     def test_image_background_requires_a_file(self) -> None:
         effect = CameraEffect(background="image", background_image="/tmp/does-not-exist-vmss.png")
@@ -203,6 +212,21 @@ class BackgroundBlendTests(unittest.TestCase):
         hidden = privacy_frame(frame.shape, CameraEffect(background="color", background_color="#00ff00"))
         self.assertFalse(np.array_equal(hidden, frame))
         self.assertEqual(tuple(hidden[0, 0]), (0, 255, 0))
+
+    def test_a_slow_model_is_not_used_when_a_fast_one_fits(self) -> None:
+        slow = CutProfile("modnet", "CPUExecutionProvider", True, 80.0)
+        fast_plain = CutProfile("selfie", "opencv-dnn", False, 18.0)
+        fast_refine = CutProfile("selfie", "opencv-dnn", True, 27.0)
+        detailed = CutProfile("modnet", "CUDAExecutionProvider", True, 12.0)
+        auto = pick_profile([slow, fast_plain, fast_refine], "auto")
+        self.assertEqual(auto.model, "selfie")
+        self.assertTrue(auto.refine)
+        performance = pick_profile([slow, fast_plain, fast_refine], "performance")
+        self.assertEqual((performance.model, performance.refine), ("selfie", False))
+        high = pick_profile([slow, fast_plain, fast_refine, detailed], "high")
+        self.assertEqual(high.provider, "CUDAExecutionProvider")
+        fallback = pick_profile([slow, fast_plain], "high")
+        self.assertEqual(fallback.model, "selfie")
 
     def test_the_camera_feed_can_be_created_before_a_size_is_known(self) -> None:
         feed = CameraFeed()
