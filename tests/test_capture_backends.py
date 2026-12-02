@@ -80,6 +80,7 @@ class CaptureBackendTests(unittest.TestCase):
         self.assertIn("18", command)
         self.assertIn("zerolatency", command)
         self.assertIn("-atomic_writing", command)
+        self.assertIn("force-cfr=0", command)
 
     def test_the_sharpest_30fps_mjpeg_mode_is_chosen(self) -> None:
         listing = """

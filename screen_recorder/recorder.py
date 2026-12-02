@@ -773,7 +773,18 @@ class Recorder:
         if config.include_screen:
             video_codec = ["-preset", "veryfast", "-tune", "zerolatency", "-crf", "23"]
         else:
-            video_codec = ["-preset", "veryfast", "-tune", "zerolatency", "-crf", "18"]
+            video_codec = [
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "18",
+                # The tune would stamp a constant frame rate over late mattes
+                # and make a pause play back as a jump.
+                "-x264-params",
+                "force-cfr=0",
+            ]
         cmd += [
             # Shared t=0 for all streams (preserves relative A/V + PiP timing).
             "-avoid_negative_ts",

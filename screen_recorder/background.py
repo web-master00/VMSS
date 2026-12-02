@@ -7,13 +7,10 @@ OpenCV on Ubuntu cannot run this network, so the first background
 effect downloads ONNX Runtime into the VMSS data folder.
 
 If that library is not available, the cut falls back to Google's
-MediaPipe selfie model (Apache-2.0). That mask is only a 256x256 guess,
-so it is closed up before use. Stray hairs are folded into one outline
-of the head and body. The inside of that outline stays solid, including
-where a hand crosses the body. Only the rim against the room fades.
-While the next matte is computing, the last one is shifted onto the
-current frame so the room does not sit on the person. A new model cut
-eases into that outline; only a real move replaces it at once.
+MediaPipe selfie model (Apache-2.0). Either score stays soft. A guided
+filter fits the edge to the full-size frame, the solid body stays the
+camera pixel, and hair stays a partial weight. Each new matte replaces
+the previous one. The old cut is not slid forward.
 """
 
 from __future__ import annotations
@@ -71,20 +68,20 @@ class _Segmenter:
             cv2 = _cv2()
             if self._session is not None:
                 alpha = _matting_alpha(self._session, frame)
-                full = cv2.resize(
-                    alpha,
-                    (frame.shape[1], frame.shape[0]),
-                    interpolation=cv2.INTER_LINEAR,
+            else:
+                boosted = _boost_contrast(frame)
+                blob = cv2.dnn.blobFromImage(
+                    boosted, 1.0 / 255.0, (256, 256), swapRB=True
                 )
-                return smooth_silhouette(full)
-            boosted = _boost_contrast(frame)
-            blob = cv2.dnn.blobFromImage(
-                boosted, 1.0 / 255.0, (256, 256), swapRB=True
+                self._net.setInput(blob)
+                output = self._net.forward()
+                alpha = output[0, 0].astype("float32")
+            full = cv2.resize(
+                alpha,
+                (frame.shape[1], frame.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
             )
-            self._net.setInput(blob)
-            output = self._net.forward()
-            small = solidify_mask(output[0, 0].astype("float32"))
-            return snap_mask_edges(small, frame)
+            return fit_matte(full, frame)
 
     def background_for(self, frame, effect: CameraEffect):  # noqa: ANN001
         cv2 = _cv2()
@@ -550,6 +547,23 @@ def _guided_filter(guide, src, radius: int, eps: float):  # noqa: ANN001, ANN202
     return mean_a * guide + mean_b
 
 
+def fit_matte(alpha, frame):  # noqa: ANN001, ANN202
+    """Fit a soft matte to the full-size picture.
+
+    The body the network is sure about stays solid. The room it is sure
+    about stays empty. Hair and the other partial pixels keep their weight,
+    and the guided filter moves that band onto the real color edge.
+    """
+    import numpy as np
+
+    values = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+    fitted = snap_mask_edges(values, frame, radius=3, eps=0.002)
+    fitted = np.clip(fitted, 0.0, 1.0).astype(np.float32)
+    fitted[values >= 0.8] = 1.0
+    fitted[values <= 0.05] = 0.0
+    return fitted
+
+
 def snap_mask_edges(mask, frame, radius: int | None = None, eps: float | None = None):  # noqa: ANN001, ANN202
     """Move the soft mask onto the real edges in the camera frame."""
     import numpy as np
@@ -603,7 +617,12 @@ def blend(frame, mask, effect: CameraEffect):  # noqa: ANN001, ANN202
     background = _SEGMENTER.background_for(frame, effect)
     if background.shape[:2] != frame.shape[:2]:
         background = _cover(background, frame.shape[1], frame.shape[0])
-    weight = mask.astype(np.float32)[..., None]
+    weight = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    # A little of the new background crosses the partial pixels, so a soft
+    # hair edge does not keep a hard line of the old room.
+    fringe = np.clip(weight * (1.0 - weight) * 4.0, 0.0, 1.0)
+    weight = weight * (1.0 - 0.12 * fringe)
+    weight = weight[..., None]
     mixed = frame.astype(np.float32) * weight + background.astype(np.float32) * (1.0 - weight)
     return np.clip(mixed, 0, 255).astype(np.uint8)
 
@@ -729,8 +748,9 @@ class CameraFeed:
             self._ready.set()
             # The matte takes longer than one camera frame. A second thread
             # keeps computing it while this loop writes every camera frame
-            # with the newest finished matte, so the recording stays smooth.
-            shared: dict = {"frame": None, "mask": None, "gray": None, "base": None}
+            # with the newest finished matte. The matte is not slid forward:
+            # a carried outline is what left the old hand in the picture.
+            shared: dict = {"frame": None, "mask": None}
             shared_lock = threading.Lock()
 
             def _follow_camera() -> None:
@@ -745,24 +765,8 @@ class CameraFeed:
                         matte = _SEGMENTER.mask(current)
                     except SegmentationUnavailable:
                         continue
-                    gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
-                    with shared_lock:
-                        previous = shared["mask"]
-                        prev_gray = shared["gray"]
-                        prev_base = shared["base"]
-                    if previous is not None and prev_gray is not None and prev_base is not None:
-                        flowed = shift_mask(
-                            previous,
-                            prev_gray,
-                            gray,
-                            previous_color=prev_base,
-                            color=current,
-                        )
-                        matte = ease_outline(flowed, matte)
                     with shared_lock:
                         shared["mask"] = matte
-                        shared["gray"] = gray
-                        shared["base"] = current
 
             follower = threading.Thread(
                 target=_follow_camera, name="vmss-camera-matte", daemon=True
@@ -779,13 +783,8 @@ class CameraFeed:
                     with shared_lock:
                         shared["frame"] = frame.copy()
                         matte = shared["mask"]
-                        base_gray = shared["gray"]
-                        base = shared["base"]
                     if matte is None or matte.shape[:2] != frame.shape[:2]:
                         continue
-                    if base_gray is not None and base_gray.shape[:2] == frame.shape[:2]:
-                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                        matte = shift_mask(matte, base_gray, gray, previous_color=base, color=frame)
                     try:
                         painted = blend(frame, matte, effect)
                     except SegmentationUnavailable:

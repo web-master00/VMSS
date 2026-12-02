@@ -19,6 +19,7 @@ from screen_recorder.background import (
     hold_mask,
     matting_input_size,
     shift_mask,
+    fit_matte,
     snap_mask_edges,
     smooth_silhouette,
     solidify_mask,
@@ -164,6 +165,18 @@ class BackgroundBlendTests(unittest.TestCase):
         mask = np.ones((4, 4), dtype=np.float32)
         mixed = blend(frame, mask, CameraEffect(background="blur"))
         self.assertTrue(np.array_equal(mixed, frame))
+
+    def test_hair_stays_partial_and_the_body_stays_solid(self) -> None:
+        frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        frame[:, 16:] = 220
+        alpha = np.zeros((32, 32), dtype=np.float32)
+        alpha[:, 20:] = 0.95
+        alpha[:, 12:20] = 0.4
+        fitted = fit_matte(alpha, frame)
+        self.assertGreater(float(fitted[:, 24].mean()), 0.95)
+        self.assertLess(float(fitted[:, 2].mean()), 0.08)
+        self.assertGreater(float(fitted[:, 15].mean()), 0.15)
+        self.assertLess(float(fitted[:, 15].mean()), 0.9)
 
     def test_matting_size_stays_on_the_model_grid(self) -> None:
         width, height = matting_input_size(1280, 720)
