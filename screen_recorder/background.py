@@ -8,9 +8,10 @@ effect downloads ONNX Runtime into the VMSS data folder.
 
 If that library is not available, the cut falls back to Google's
 MediaPipe selfie model (Apache-2.0). That mask is only a 256x256 guess,
-so it is closed up before use. Hair is kept solid, with only a thin
-fringe left soft. While the next matte is computing, the last one is
-shifted onto the current frame so the room does not sit on the person.
+so it is closed up before use. Stray hairs are folded into a smooth
+head-and-body silhouette: the person stays solid, and only the rim
+fades. While the next matte is computing, the last one is shifted onto
+the current frame so the room does not sit on the person.
 """
 
 from __future__ import annotations
@@ -67,13 +68,13 @@ class _Segmenter:
             self._load()
             cv2 = _cv2()
             if self._session is not None:
-                small = tighten_matte(_matting_alpha(self._session, frame))
+                alpha = _matting_alpha(self._session, frame)
                 full = cv2.resize(
-                    small,
+                    alpha,
                     (frame.shape[1], frame.shape[0]),
                     interpolation=cv2.INTER_LINEAR,
                 )
-                return commit_trimap(full)
+                return smooth_silhouette(full)
             boosted = _boost_contrast(frame)
             blob = cv2.dnn.blobFromImage(
                 boosted, 1.0 / 255.0, (256, 256), swapRB=True
@@ -289,23 +290,36 @@ def _matting_alpha(session, frame):  # noqa: ANN001, ANN202
     return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
-def commit_trimap(mask, room: float = 0.08, person: float = 0.22):  # noqa: ANN001, ANN202
-    """Make hair and body solid. Only a thin fringe stays translucent.
+def smooth_silhouette(mask):  # noqa: ANN001, ANN202
+    """Fold stray hairs into a smooth outline of the head and body.
 
-    A wide soft band is what lets the replacement room show through the
-    hair. Pixels the model even partly calls a person are kept opaque.
+    A hard cutoff keeps every flyaway as its own opaque speck, which reads
+    as a sticker. Hairs close to the head merge into it, isolated ones
+    drop away, and the inside stays solid. Only a few pixels at the rim fade.
     """
     import numpy as np
 
+    cv2 = _cv2()
     values = np.clip(mask, 0.0, 1.0).astype(np.float32)
-    values[values <= room] = 0.0
-    values[values >= person] = 1.0
-    return values
-
-
-def tighten_matte(mask):  # noqa: ANN001, ANN202
-    """Trimap used on the network matte before it is tracked across frames."""
-    return commit_trimap(mask)
+    height, width = values.shape[:2]
+    long_side = max(height, width, 1)
+    if long_side > 360:
+        scale = 360.0 / long_side
+        small_w = max(32, int(round(width * scale)))
+        small_h = max(32, int(round(height * scale)))
+        work = cv2.resize(values, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    else:
+        work = values
+    merged = cv2.GaussianBlur(work, (0, 0), 1.4)
+    solid = (merged >= 0.42).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    solid = cv2.morphologyEx(solid, cv2.MORPH_OPEN, kernel)
+    solid = cv2.morphologyEx(solid, cv2.MORPH_CLOSE, kernel)
+    dist = cv2.distanceTransform(solid, cv2.DIST_L2, 3)
+    alpha = np.clip(dist / 2.2, 0.0, 1.0).astype(np.float32)
+    if alpha.shape[0] != height or alpha.shape[1] != width:
+        alpha = cv2.resize(alpha, (width, height), interpolation=cv2.INTER_LINEAR)
+    return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
 
 def _boost_contrast(frame):  # noqa: ANN001, ANN202
@@ -407,8 +421,8 @@ def shift_mask(previous, previous_gray, gray, previous_color=None, color=None): 
         borderValue=0,
     )
     diff = np.mean(np.abs(sampled.astype(np.float32) - color.astype(np.float32)), axis=2)
-    # A small mismatch is focus and light. A sleeve against the bright window is not.
-    agree = np.clip((40.0 - diff) / 20.0, 0.0, 1.0).astype(np.float32)
+    # Light and a soft rim stay. A sleeve left over the bright window does not.
+    agree = np.clip((52.0 - diff) / 10.0, 0.0, 1.0).astype(np.float32)
     return warped * agree
 
 

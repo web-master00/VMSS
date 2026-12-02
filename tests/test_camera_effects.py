@@ -18,8 +18,8 @@ from screen_recorder.background import (
     matting_input_size,
     shift_mask,
     snap_mask_edges,
+    smooth_silhouette,
     solidify_mask,
-    tighten_matte,
 )
 from screen_recorder.effects import (
     CameraEffect,
@@ -169,13 +169,18 @@ class BackgroundBlendTests(unittest.TestCase):
         self.assertEqual(height % 32, 0)
         self.assertEqual(max(width, height), 320)
 
-    def test_hair_becomes_solid_and_only_a_fringe_stays_soft(self) -> None:
-        mask = np.array([[0.02, 0.12], [0.9, 0.4]], dtype=np.float32)
-        tight = tighten_matte(mask)
-        self.assertEqual(float(tight[0, 0]), 0.0)
-        self.assertAlmostEqual(float(tight[0, 1]), 0.12, places=5)
-        self.assertEqual(float(tight[1, 0]), 1.0)
-        self.assertEqual(float(tight[1, 1]), 1.0)
+    def test_stray_hairs_fold_into_a_smooth_silhouette(self) -> None:
+        mask = np.zeros((80, 80), dtype=np.float32)
+        yy, xx = np.ogrid[:80, :80]
+        mask[(yy - 34) ** 2 + (xx - 36) ** 2 <= 16 ** 2] = 1.0
+        mask[10:28, 58] = 0.85
+        mask[70, 70] = 0.95
+        smooth = smooth_silhouette(mask)
+        self.assertGreater(float(smooth[34, 36]), 0.95)
+        self.assertLess(float(smooth[12, 58]), 0.15)
+        self.assertLess(float(smooth[70, 70]), 0.15)
+        fringe = int(((smooth > 0.2) & (smooth < 0.8)).sum())
+        self.assertGreater(fringe, 20)
 
     def test_a_hole_in_the_person_is_filled(self) -> None:
         mask = np.ones((32, 32), dtype=np.float32)
