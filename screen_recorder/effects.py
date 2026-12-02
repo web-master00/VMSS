@@ -1,4 +1,4 @@
-"""Camera look options and the FFmpeg filters that paint them."""
+"""Background options, output shape, and the FFmpeg filters that paint them."""
 
 from __future__ import annotations
 
@@ -7,17 +7,11 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-TINTS = ("none", "warm", "cool", "mono")
+SHAPES = ("full", "landscape", "reel", "square", "round")
 BACKGROUNDS = ("off", "blur", "color", "image")
 DEFAULT_BACKGROUND_COLOR = "#241430"
 LOOK_PATH = Path.home() / ".local" / "share" / "vmss" / "camera-look.json"
 BACKGROUND_DIR = Path.home() / ".local" / "share" / "vmss" / "backgrounds"
-
-_TINT_FILTERS = {
-    "warm": "colorbalance=rs=0.10:gs=0.03:bs=-0.12:rm=0.05:bm=-0.05",
-    "cool": "colorbalance=rs=-0.08:gs=0.02:bs=0.12:rm=-0.04:bm=0.06",
-    "mono": "hue=s=0",
-}
 
 
 def camera_capture_size(include_screen: bool) -> tuple[int, int]:
@@ -43,11 +37,9 @@ def _choice(payload: dict, key: str, allowed: tuple[str, ...], default: str) -> 
 
 @dataclass
 class CameraEffect:
-    """Whole-camera styling plus an optional segmented background."""
+    """Output shape plus an optional segmented camera background."""
 
-    blur: bool = False
-    tint: str = "none"
-    frame: bool = False
+    shape: str = "full"
     rounded: bool = False
     background: str = "off"
     background_color: str = DEFAULT_BACKGROUND_COLOR
@@ -60,10 +52,8 @@ class CameraEffect:
             color = DEFAULT_BACKGROUND_COLOR
         image = str(payload.get("background_image") or "").strip()
         return cls(
-            blur=_flag(payload, "camera_blur"),
-            tint=_choice(payload, "camera_tint", TINTS, "none"),
-            frame=_flag(payload, "camera_frame"),
-            rounded=_flag(payload, "camera_rounded"),
+            shape=_choice(payload, "shape", SHAPES, "full"),
+            rounded=_flag(payload, "rounded"),
             background=_choice(payload, "background", BACKGROUNDS, "off"),
             background_color=color,
             background_image=image or None,
@@ -75,7 +65,7 @@ class CameraEffect:
 
     @property
     def affects_picture(self) -> bool:
-        return self.needs_segmentation or self.blur or self.tint != "none" or self.frame or self.rounded
+        return self.needs_segmentation
 
     def validate(self) -> None:
         if self.background == "image":
@@ -85,13 +75,9 @@ class CameraEffect:
 
     def describe(self) -> str:
         parts: list[str] = []
-        if self.blur:
-            parts.append("blur")
-        if self.tint != "none":
-            parts.append(self.tint)
-        if self.frame:
-            parts.append("frame")
-        if self.rounded:
+        if self.shape != "full":
+            parts.append(self.shape)
+        if self.rounded and self.shape != "round":
             parts.append("rounded")
         if self.background == "blur":
             parts.append("room-blur")
@@ -123,10 +109,8 @@ def remember_background_image(source: Path, folder: Path = BACKGROUND_DIR) -> Pa
 
 def save_look(effect: CameraEffect, path: Path = LOOK_PATH) -> None:
     payload = {
-        "camera_blur": effect.blur,
-        "camera_tint": effect.tint,
-        "camera_frame": effect.frame,
-        "camera_rounded": effect.rounded,
+        "shape": effect.shape,
+        "rounded": effect.rounded,
         "background": effect.background,
         "background_color": effect.background_color,
         "background_image": effect.background_image or "",
@@ -158,10 +142,8 @@ def load_saved_look(path: Path = LOOK_PATH) -> dict:
 
 def _look_payload(effect: CameraEffect) -> dict:
     return {
-        "camera_blur": effect.blur,
-        "camera_tint": effect.tint,
-        "camera_frame": effect.frame,
-        "camera_rounded": effect.rounded,
+        "shape": effect.shape,
+        "rounded": effect.rounded,
         "background": effect.background,
         "background_color": effect.background_color,
         "background_image": effect.background_image or "",
@@ -197,46 +179,76 @@ def camera_filter(
     pip: tuple[int, int] | None,
 ) -> str:
     """FFmpeg chain from the camera input to a labeled stream."""
+    del effect
     steps = [f"[{camera_index}:v]fps={fps}"]
-    steps.extend(_style_steps(effect, pip))
-    pixel_format = "yuva420p" if effect.rounded else "yuv420p"
-    steps.append(f"format={pixel_format}[{output_label}]")
-    return ",".join(steps)
-
-
-def preview_filter(effect: CameraEffect, width: int, height: int) -> str:
-    """Same look, for one preview frame. Empty when the frame needs no styling.
-
-    The preview image is already the camera frame, so the picture-in-picture
-    scale is left off. Rounded corners are emitted as RGBA so a PNG can keep
-    the transparent corners.
-    """
-    if not (effect.blur or effect.tint != "none" or effect.frame or effect.rounded):
-        return ""
-    steps = _style_steps(effect, (width, height))
-    steps = [step for step in steps if not step.startswith("scale=") and not step.startswith("pad=")]
-    if effect.rounded:
-        steps.append("format=rgba")
-    return ",".join(steps)
-
-
-def _style_steps(effect: CameraEffect, pip: tuple[int, int] | None) -> list[str]:
-    steps: list[str] = []
-    if effect.blur:
-        steps.append("gblur=sigma=10")
-    tint = _TINT_FILTERS.get(effect.tint)
-    if tint:
-        steps.append(tint)
     if pip is not None:
         width, height = pip
         steps.append(f"scale={width}:{height}:force_original_aspect_ratio=decrease")
         steps.append(f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
-        radius = max(12, min(width, height) // 6)
+    steps.append(f"format=yuv420p[{output_label}]")
+    return ",".join(steps)
+
+
+def preview_filter(effect: CameraEffect, width: int, height: int) -> str:
+    """Kept for the preview path. Shape is applied to the finished recording."""
+    del effect, width, height
+    return ""
+
+
+def _even(value: float) -> int:
+    rounded = int(round(value))
+    if rounded % 2:
+        rounded -= 1
+    return max(2, rounded)
+
+
+def frame_size(width: int, height: int, shape: str) -> tuple[int, int]:
+    """Largest even frame of `shape` that fits inside the captured picture."""
+    width = _even(width)
+    height = _even(height)
+    if shape == "landscape":
+        return _fit_ratio(width, height, 16, 9)
+    if shape == "reel":
+        return _fit_ratio(width, height, 9, 16)
+    if shape in {"square", "round"}:
+        side = min(width, height)
+        return side, side
+    return width, height
+
+
+def _fit_ratio(width: int, height: int, ratio_w: int, ratio_h: int) -> tuple[int, int]:
+    if width * ratio_h >= height * ratio_w:
+        out_h = height
+        out_w = _even(out_h * ratio_w / ratio_h)
     else:
-        radius = 48
-    if effect.frame:
-        steps.append("drawbox=x=0:y=0:w=iw:h=ih:color=white@0.92:t=6")
-    if effect.rounded:
-        steps.append("format=yuva420p")
-        steps.append(rounded_geq(radius))
-    return steps
+        out_w = width
+        out_h = _even(out_w * ratio_h / ratio_w)
+    return min(out_w, width), min(out_h, height)
+
+
+def output_shape_chain(
+    effect: CameraEffect,
+    width: int,
+    height: int,
+    fps: int,
+    source: str = "vsrc",
+) -> str | None:
+    """Crop `[source]` into `[vout]`. None when the recording stays full-frame.
+
+    Round is a circle. Rounded corners soften the other shapes. The area
+    outside the shape is black, so a normal video file can play it.
+    """
+    out_w, out_h = frame_size(width, height, effect.shape)
+    same = (out_w, out_h) == (_even(width), _even(height))
+    mask = effect.shape == "round" or (effect.rounded and effect.shape != "round")
+    if same and not mask:
+        return None
+    crop = f"crop={out_w}:{out_h}:(iw-{out_w})/2:(ih-{out_h})/2"
+    if not mask:
+        return f"[{source}]{crop}[vout]"
+    radius = min(out_w, out_h) // 2 if effect.shape == "round" else max(16, min(out_w, out_h) // 10)
+    return (
+        f"[{source}]{crop},format=yuva420p,{rounded_geq(radius)}[cut];"
+        f"color=c=black:s={out_w}x{out_h}:r={fps},format=yuv420p[mat];"
+        f"[mat][cut]overlay=0:0:format=auto,format=yuv420p[vout]"
+    )

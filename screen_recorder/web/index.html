@@ -17,6 +17,7 @@
     <header class="topbar glass">
       <div class="brand">
         <img class="brand-logo" src="assets/vmss-logo.png" alt="VMSS" />
+        <span class="brand-version" id="appVersion" title="Installed version"></span>
       </div>
       <button type="button" class="ghost-btn update-btn" id="btnUpdate">Update</button>
       <div class="session-chip" id="sessionChip">Capture · ready</div>
@@ -176,41 +177,6 @@
             <div class="device-menu" id="camMenu" hidden role="listbox"></div>
           </div>
 
-          <div class="look-card" id="lookCard" hidden>
-            <div>
-              <strong>Camera look</strong>
-              <p>Blur, tint, frame, and rounded corners change the whole camera. Background effects keep you sharp and replace the room.</p>
-            </div>
-            <div>
-              <span class="look-label">Whole camera</span>
-              <div class="chip-row" id="styleChips">
-                <button type="button" class="chip" data-style="blur" aria-pressed="false">Blur</button>
-                <button type="button" class="chip" data-style="warm" aria-pressed="false">Warm</button>
-                <button type="button" class="chip" data-style="cool" aria-pressed="false">Cool</button>
-                <button type="button" class="chip" data-style="mono" aria-pressed="false">Mono</button>
-                <button type="button" class="chip" data-style="frame" aria-pressed="false">Frame</button>
-                <button type="button" class="chip" data-style="rounded" aria-pressed="false">Rounded</button>
-              </div>
-            </div>
-            <div>
-              <span class="look-label">Background</span>
-              <div class="chip-row" id="bgChips">
-                <button type="button" class="chip" data-bg="off" aria-pressed="true">Off</button>
-                <button type="button" class="chip" data-bg="blur" aria-pressed="false">Blur room</button>
-                <button type="button" class="chip" data-bg="color" aria-pressed="false">Color</button>
-                <button type="button" class="chip" data-bg="image" aria-pressed="false">Image</button>
-              </div>
-            </div>
-            <div class="look-extra" id="bgColorRow" hidden>
-              <label for="bgColor">Color</label>
-              <input id="bgColor" type="color" value="#241430" aria-label="Background color" />
-            </div>
-            <div class="look-extra" id="bgImageRow" hidden>
-              <input id="bgImage" type="text" readonly placeholder="Choose a background image" />
-              <button type="button" class="ghost-btn" id="btnBgImage">Browse</button>
-            </div>
-          </div>
-
           <div class="source-card" data-source="mic">
             <label class="source-main" for="srcMic">
               <input type="checkbox" id="srcMic" checked />
@@ -249,6 +215,47 @@
               <span class="toggle" aria-hidden="true"></span>
             </label>
             <div class="device-menu" id="sysMenu" hidden role="listbox"></div>
+          </div>
+        </div>
+
+        <div class="look-card" id="shapeCard">
+          <div>
+            <strong>Shape</strong>
+            <p>Crops the finished recording. This applies to the screen and to the camera.</p>
+          </div>
+          <div class="chip-row" id="shapeChips">
+            <button type="button" class="chip" data-shape="full" aria-pressed="true">Full</button>
+            <button type="button" class="chip" data-shape="landscape" aria-pressed="false">Landscape</button>
+            <button type="button" class="chip" data-shape="reel" aria-pressed="false">Reel</button>
+            <button type="button" class="chip" data-shape="square" aria-pressed="false">Square</button>
+            <button type="button" class="chip" data-shape="round" aria-pressed="false">Round</button>
+          </div>
+          <div class="chip-row" id="roundedRow">
+            <button type="button" class="chip" id="btnRounded" aria-pressed="false">Rounded corners</button>
+          </div>
+        </div>
+
+        <div class="look-card" id="lookCard" hidden>
+          <div>
+            <strong>Background</strong>
+            <p>Keeps you sharp and replaces the room behind you.</p>
+          </div>
+          <div>
+            <span class="look-label">Camera background</span>
+            <div class="chip-row" id="bgChips">
+              <button type="button" class="chip" data-bg="off" aria-pressed="true">Off</button>
+              <button type="button" class="chip" data-bg="blur" aria-pressed="false">Blur room</button>
+              <button type="button" class="chip" data-bg="color" aria-pressed="false">Color</button>
+              <button type="button" class="chip" data-bg="image" aria-pressed="false">Image</button>
+            </div>
+          </div>
+          <div class="look-extra" id="bgColorRow" hidden>
+            <label for="bgColor">Color</label>
+            <input id="bgColor" type="color" value="#241430" aria-label="Background color" />
+          </div>
+          <div class="look-extra" id="bgImageRow" hidden>
+            <input id="bgImage" type="text" readonly placeholder="Choose a background image" />
+            <button type="button" class="ghost-btn" id="btnBgImage">Browse</button>
           </div>
         </div>
 

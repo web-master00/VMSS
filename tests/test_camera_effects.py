@@ -23,8 +23,9 @@ from screen_recorder.background import (
 from screen_recorder.effects import (
     CameraEffect,
     camera_filter,
+    frame_size,
     load_saved_look,
-    preview_filter,
+    output_shape_chain,
     remember_background_image,
     save_look,
 )
@@ -34,9 +35,9 @@ from screen_recorder.recorder import RecordConfig, Recorder
 class CameraEffectTests(unittest.TestCase):
     def test_unknown_choices_fall_back(self) -> None:
         effect = CameraEffect.from_payload(
-            {"camera_tint": "neon", "background": "hologram", "background_color": "blue"}
+            {"shape": "hexagon", "background": "hologram", "background_color": "blue"}
         )
-        self.assertEqual(effect.tint, "none")
+        self.assertEqual(effect.shape, "full")
         self.assertEqual(effect.background, "off")
         self.assertEqual(effect.background_color, "#241430")
 
@@ -55,18 +56,23 @@ class CameraEffectTests(unittest.TestCase):
             "format=yuv420p[cam]",
         )
 
-    def test_style_filters_are_applied_before_the_overlay(self) -> None:
-        effect = CameraEffect(blur=True, tint="warm", frame=True, rounded=True)
-        chain = camera_filter(effect, 1, 25, "cam", pip=(320, 240))
-        self.assertIn("gblur=sigma=10", chain)
-        self.assertIn("colorbalance=rs=0.10", chain)
-        self.assertIn("drawbox=", chain)
-        self.assertIn("geq=", chain)
-        self.assertIn("\\,", chain)
-        self.assertTrue(chain.endswith("format=yuva420p[cam]"))
-        preview = preview_filter(effect, 640, 360)
-        self.assertNotIn("scale=", preview)
-        self.assertIn("format=rgba", preview)
+    def test_shapes_fit_inside_a_widescreen_frame(self) -> None:
+        self.assertEqual(frame_size(1920, 1080, "full"), (1920, 1080))
+        self.assertEqual(frame_size(1920, 1080, "landscape"), (1920, 1080))
+        self.assertEqual(frame_size(1920, 1080, "square"), (1080, 1080))
+        self.assertEqual(frame_size(1920, 1080, "round"), (1080, 1080))
+        reel_w, reel_h = frame_size(1920, 1080, "reel")
+        self.assertGreater(reel_h, reel_w)
+        self.assertEqual(reel_w % 2, 0)
+        self.assertEqual(reel_h % 2, 0)
+        self.assertIsNone(output_shape_chain(CameraEffect(), 1920, 1080, 25))
+        circle = output_shape_chain(CameraEffect(shape="round"), 1920, 1080, 25)
+        self.assertIn("crop=1080:1080", circle)
+        self.assertIn("geq=", circle)
+        self.assertIn("color=c=black:s=1080x1080", circle)
+        soft = output_shape_chain(CameraEffect(shape="landscape", rounded=True), 1920, 1080, 25)
+        self.assertIn("crop=1920:1080", soft)
+        self.assertIn("geq=", soft)
 
     def test_chosen_background_image_is_remembered(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -97,7 +103,7 @@ class CameraEffectTests(unittest.TestCase):
         self.assertEqual(loaded["background"], "off")
         self.assertEqual(loaded["background_image"], "")
 
-    def test_recording_command_keeps_v4l2_for_style_only(self) -> None:
+    def test_shape_crops_the_screen_without_replacing_the_camera(self) -> None:
         config = RecordConfig(
             output_dir=Path("/tmp"),
             include_screen=True,
@@ -105,15 +111,16 @@ class CameraEffectTests(unittest.TestCase):
             include_mic=False,
             include_system=False,
             camera_device="/dev/video0",
-            effect=CameraEffect(blur=True, tint="mono"),
+            effect=CameraEffect(shape="square", rounded=True),
         )
         with patch("screen_recorder.recorder.screen_size", return_value=(1920, 1080)):
             command = Recorder()._build_command("ffmpeg", config, Path("/tmp/out.mp4"))
         self.assertIn("v4l2", command)
         self.assertNotIn("bgr24", command)
         graph = command[command.index("-filter_complex") + 1]
-        self.assertIn("gblur=sigma=10", graph)
-        self.assertIn("hue=s=0", graph)
+        self.assertIn("crop=1080:1080", graph)
+        self.assertIn("geq=", graph)
+        self.assertNotIn("gblur", graph)
 
     def test_segmented_background_uses_a_raw_pipe(self) -> None:
         config = RecordConfig(

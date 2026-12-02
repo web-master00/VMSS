@@ -37,9 +37,7 @@ const state = {
     requiresReview: false,
   },
   look: {
-    blur: false,
-    tint: "none",
-    frame: false,
+    shape: "full",
     rounded: false,
     background: "off",
     color: "#241430",
@@ -716,10 +714,8 @@ function applyDevices(data) {
 
 function cameraEffectPayload() {
   return {
-    camera_blur: state.look.blur,
-    camera_tint: state.look.tint,
-    camera_frame: state.look.frame,
-    camera_rounded: state.look.rounded,
+    shape: state.look.shape,
+    rounded: state.look.rounded,
     background: state.look.background,
     background_color: state.look.color,
     background_image: state.look.image,
@@ -727,18 +723,13 @@ function cameraEffectPayload() {
 }
 
 function renderLook() {
-  document.querySelectorAll("#styleChips .chip").forEach((chip) => {
-    const style = chip.dataset.style;
-    const pressed =
-      style === "blur"
-        ? state.look.blur
-        : style === "frame"
-          ? state.look.frame
-          : style === "rounded"
-            ? state.look.rounded
-            : state.look.tint === style;
-    chip.setAttribute("aria-pressed", pressed ? "true" : "false");
+  document.querySelectorAll("#shapeChips .chip").forEach((chip) => {
+    chip.setAttribute("aria-pressed", chip.dataset.shape === state.look.shape ? "true" : "false");
   });
+  const rounded = $("btnRounded");
+  const roundedRow = $("roundedRow");
+  if (rounded) rounded.setAttribute("aria-pressed", state.look.rounded ? "true" : "false");
+  if (roundedRow) roundedRow.hidden = state.look.shape === "round";
   document.querySelectorAll("#bgChips .chip").forEach((chip) => {
     chip.setAttribute("aria-pressed", chip.dataset.bg === state.look.background ? "true" : "false");
   });
@@ -758,12 +749,15 @@ function renderLook() {
 
 function updateLookCard() {
   const card = $("lookCard");
-  if (!card) return;
   const camera = $("srcCamera");
-  card.hidden = !(camera && camera.checked);
+  if (card) card.hidden = !(camera && camera.checked);
   const locked = state.recording || !!state.busy;
-  card.querySelectorAll("button, input").forEach((el) => {
-    el.disabled = locked;
+  ["shapeCard", "lookCard"].forEach((id) => {
+    const panel = $(id);
+    if (!panel) return;
+    panel.querySelectorAll("button, input").forEach((el) => {
+      el.disabled = locked;
+    });
   });
   renderLook();
 }
@@ -830,10 +824,8 @@ window.nexus = {
   },
   setLook(look) {
     if (!look) return;
-    state.look.blur = !!look.camera_blur;
-    state.look.tint = look.camera_tint || "none";
-    state.look.frame = !!look.camera_frame;
-    state.look.rounded = !!look.camera_rounded;
+    state.look.shape = look.shape || "full";
+    state.look.rounded = !!look.rounded;
     state.look.background = look.background || "off";
     state.look.color = look.background_color || "#241430";
     state.look.image = look.background_image || "";
@@ -879,6 +871,16 @@ window.nexus = {
       clearPreview();
       syncLivePreview();
     }
+  },
+  setVersion(version) {
+    if (!version) return;
+    const label = "v" + version;
+    const el = $("appVersion");
+    if (el) {
+      el.textContent = label;
+      el.title = "Installed version " + version;
+    }
+    document.title = "VMSS " + version;
   },
   setHotkeyInfo(info) {
     if (!info) return;
@@ -1156,18 +1158,19 @@ $("srcCamera").addEventListener("change", () => {
   syncCameraPreview();
   requestSyncProfile();
 });
-document.querySelectorAll("#styleChips .chip").forEach((chip) => {
+document.querySelectorAll("#shapeChips .chip").forEach((chip) => {
   chip.addEventListener("click", () => {
     if (chip.disabled) return;
-    const style = chip.dataset.style;
-    if (style === "blur") state.look.blur = !state.look.blur;
-    else if (style === "frame") state.look.frame = !state.look.frame;
-    else if (style === "rounded") state.look.rounded = !state.look.rounded;
-    else state.look.tint = state.look.tint === style ? "none" : style;
+    state.look.shape = chip.dataset.shape || "full";
     renderLook();
-    syncCameraPreview();
     saveLook();
   });
+});
+$("btnRounded").addEventListener("click", () => {
+  if ($("btnRounded").disabled) return;
+  state.look.rounded = !state.look.rounded;
+  renderLook();
+  saveLook();
 });
 document.querySelectorAll("#bgChips .chip").forEach((chip) => {
   chip.addEventListener("click", () => {

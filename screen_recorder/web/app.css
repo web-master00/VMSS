@@ -120,7 +120,21 @@ select:focus, input:focus { border-color: rgba(255, 122, 184, 0.55); }
 .brand {
   display: flex;
   align-items: center;
+  gap: 10px;
   min-width: 120px;
+}
+.brand-version {
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.18);
+}
+.brand-version:empty {
+  display: none;
 }
 .brand-logo {
   height: 36px;
@@ -1155,6 +1169,7 @@ body.is-recording .script-live-note {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  margin-top: 10px;
   padding: 12px;
   border-radius: 16px;
   background: rgba(0, 0, 0, 0.22);

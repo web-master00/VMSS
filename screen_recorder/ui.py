@@ -18,6 +18,7 @@ except ValueError:
     gi.require_version("WebKit2", "4.0")
 from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
 
+from . import __version__
 from .background import SegmentationUnavailable, apply_preview, ensure_segmenter
 from .update import relaunch_installed_app, update_from_github
 from .countdown import CountdownOverlay
@@ -86,7 +87,7 @@ class ScreenRecorderApp(Gtk.Application):
 
 class MainWindow(Gtk.ApplicationWindow):
     def __init__(self, application: ScreenRecorderApp) -> None:
-        super().__init__(application=application, title="VMSS")
+        super().__init__(application=application, title=f"VMSS {__version__}")
         self.app = application
         self.set_default_size(1100, 720)
         self.set_position(Gtk.WindowPosition.CENTER)
@@ -244,10 +245,15 @@ class MainWindow(Gtk.ApplicationWindow):
                     f"{json.dumps({'label': HOTKEY_LABEL, 'bound': self._hotkey_bound})}"
                     ");"
                 )
+                self._run_js(
+                    "window.nexus && window.nexus.setVersion && window.nexus.setVersion("
+                    f"{json.dumps(__version__)}"
+                    ");"
+                )
                 self._emit_log(
                     "info",
                     "VMSS started",
-                    f"display={display_name()} · log={applog.log_path()}",
+                    f"version={__version__} · display={display_name()} · log={applog.log_path()}",
                 )
             self._push_library()
             self._push_logs()

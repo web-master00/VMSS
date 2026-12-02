@@ -16,7 +16,7 @@ from typing import Callable
 
 from .background import CameraFeed
 from .devices import require_ffmpeg, screen_size
-from .effects import CameraEffect, camera_capture_size, camera_filter
+from .effects import CameraEffect, camera_capture_size, camera_filter, output_shape_chain
 from .preview import RECORD_PREVIEW_PATH
 
 # A positive calibration advances audio relative to video. It is deliberately
@@ -680,6 +680,8 @@ class Recorder:
             mask_filter = f"drawbox=x={x}:y={y}:w={mask_w}:h={mask_h}:color=black:t=fill,"
         # fps= before overlay: match rates (cam often 30) while keeping wall-clock starts
         # so overlay still lines up real moments.
+        shape = output_shape_chain(config.effect, width, height, fps)
+        video_label = "vsrc" if shape else "vout"
         if screen_i is not None and camera_i is not None:
             margin = config.camera_margin
             cam = camera_filter(
@@ -692,17 +694,21 @@ class Recorder:
             filters.append(
                 f"[{screen_i}:v]fps={fps},{mask_filter}format=yuv420p[bg];"
                 f"{cam};"
-                f"[bg][cam]overlay=W-w-{margin}:H-h-{margin}:format=auto:eof_action=repeat[vout]"
+                f"[bg][cam]overlay=W-w-{margin}:H-h-{margin}:format=auto:eof_action=repeat[{video_label}]"
             )
         elif camera_i is not None:
             filters.append(camera_filter(config.effect, camera_i, fps, "camfull", pip=None))
             filters.append(
                 f"[camfull]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height}[vout]"
+                f"crop={width}:{height}[{video_label}]"
             )
         else:
             assert screen_i is not None
-            filters.append(f"[{screen_i}:v]fps={fps},{mask_filter}format=yuv420p[vout]")
+            filters.append(
+                f"[{screen_i}:v]fps={fps},{mask_filter}format=yuv420p[{video_label}]"
+            )
+        if shape:
+            filters.append(shape)
 
         # Do NOT setpts=PTS-STARTPTS here — that resets video independently from audio
         # and causes "lips move, then sound" (video leads). Keep wall-clock PTS;
