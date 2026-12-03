@@ -99,6 +99,9 @@ class CaptureBackendTests(unittest.TestCase):
         graph = command[command.index("-filter_complex") + 1]
         self.assertNotIn("fps=25", graph)
         self.assertIn("split=2", graph)
+        self.assertIn("-vsync", command)
+        self.assertEqual(command[command.index("-vsync") + 1], "0")
+        self.assertNotIn("-fps_mode", command)
 
     def test_the_sharpest_30fps_mjpeg_mode_is_chosen(self) -> None:
         listing = """

@@ -48,6 +48,51 @@ _PROVIDER_ORDER = (
 # spend a little more, and then only when the result still moves smoothly.
 _FRAME_BUDGET_MS = 34.0
 _DETAIL_BUDGET_MS = 42.0
+_TICK_S = 1.0 / 30.0
+
+
+class StageLog:
+    """Per-stage samples for one recording. Safe to call from the worker threads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._samples: dict[str, list[float]] = {}
+        self.captured = 0
+        self.written = 0
+        self.capture_dropped = 0
+        self.encode_replaced = 0
+        self.max_capture_queued = 0
+        self.max_writer_queued = 0
+        self.last_written_id = -1
+        self.skipped_ids = 0
+
+    def add(self, name: str, started: float) -> None:
+        self.add_value(name, (time.perf_counter() - started) * 1000.0)
+
+    def add_value(self, name: str, value: float) -> None:
+        with self._lock:
+            bucket = self._samples.setdefault(name, [])
+            bucket.append(value)
+            if len(bucket) > 4000:
+                del bucket[:2000]
+
+    def snapshot(self) -> dict[str, list[float]]:
+        with self._lock:
+            return {name: list(values) for name, values in self._samples.items()}
+
+    def take(self) -> dict[str, list[float]]:
+        with self._lock:
+            samples = self._samples
+            self._samples = {}
+            return samples
+
+
+def percentile(samples: list[float], q: float) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+    return ordered[index]
 _RUNTIME_VERSION = "1.23.2"
 _RUNTIME_DIR = Path.home() / ".local" / "share" / "vmss" / "runtime"
 _OPENCV_HINT = (
@@ -71,6 +116,7 @@ class _Segmenter:
         self._color_image = None
         self._sessions: dict | None = None
         self._choice: dict = {}
+        self._stages: StageLog | None = None
         self._prev_mask = None
         self._prev_gray = None
         self._prev_time: float | None = None
@@ -91,6 +137,10 @@ class _Segmenter:
             self._load()
             alpha = self._infer_unlocked(frame, self._fallback_profile())
         full, _small = prepare_alpha(alpha, frame, None, refine=False)
+        if getattr(full, "dtype", None) is not None and full.dtype.kind == "u":
+            import numpy as np
+
+            return full.astype(np.float32) * np.float32(1.0 / 255.0)
         return full
 
     def _fallback_profile(self) -> CutProfile:
@@ -113,9 +163,16 @@ class _Segmenter:
                 "No background model is available. Reinstall VMSS from the repository."
             )
         cv2 = _cv2()
+        started = time.perf_counter()
         blob = cv2.dnn.blobFromImage(frame, 1.0 / 255.0, (256, 256), swapRB=True)
+        if self._stages is not None:
+            self._stages.add("preprocess", started)
+        started = time.perf_counter()
         self._net.setInput(blob)
-        return self._net.forward()[0, 0].astype("float32")
+        output = self._net.forward()[0, 0].astype("float32")
+        if self._stages is not None:
+            self._stages.add("inference", started)
+        return output
 
     def choose(self, frame, mode: str, background: str = "color") -> CutProfile:  # noqa: ANN001
         """Time the models that actually run here, then keep a sustainable one."""
@@ -956,23 +1013,40 @@ def prepare_alpha(alpha, frame, previous, refine: bool):  # noqa: ANN001, ANN202
         uncertainty = np.clip(1.0 - np.abs(src - 0.5) * 2.0, 0.0, 1.0)
         src = guided * uncertainty + src * (1.0 - uncertainty)
     src = stabilize_matte(src, previous)
-    if src.shape[:2] != (height, width):
-        full = cv2.resize(src, (width, height), interpolation=cv2.INTER_LINEAR)
-    else:
-        full = src
-    return np.clip(full, 0.0, 1.0).astype(np.float32), src
+    return _coverage(src, width, height), src
 
 
-def compose_bgr(foreground, background, alpha):  # noqa: ANN001, ANN202
-    """Full-resolution composite in 8-bit. Opaque pixels stay the camera pixel."""
+def _coverage(src, width: int, height: int):  # noqa: ANN001, ANN202
+    """Turn the small float matte into one full-frame uint8 coverage buffer.
+
+    Refinement stays in float at the small size. The full-frame copy is 8-bit
+    because the blend already rounds to 8 bits, and a second float frame was
+    most of the matte cost. The buffer is reused by this thread.
+    """
     import numpy as np
 
+    from .composite import _alpha_u8
+
     cv2 = _cv2()
-    coverage = np.clip(np.round(np.asarray(alpha) * 255.0), 0, 255).astype(np.uint8)
-    color = cv2.cvtColor(coverage, cv2.COLOR_GRAY2BGR)
-    person = cv2.multiply(foreground, color, scale=1.0 / 255.0)
-    room = cv2.multiply(background, cv2.bitwise_not(color), scale=1.0 / 255.0)
-    return cv2.add(person, room)
+    small = _alpha_u8(src)
+    if small.shape == (height, width):
+        return np.ascontiguousarray(small)
+    local = getattr(_COVERAGE, "buf", None)
+    if local is None or local.shape != (height, width):
+        local = np.empty((height, width), np.uint8)
+        _COVERAGE.buf = local
+    cv2.resize(small, (width, height), dst=local, interpolation=cv2.INTER_LINEAR)
+    return local
+
+
+_COVERAGE = threading.local()
+
+
+def compose_bgr(foreground, background, alpha, destination=None):  # noqa: ANN001, ANN202
+    """Full-resolution composite in 8-bit. Opaque pixels stay the camera pixel."""
+    from .composite import compose_bgr as _compose_bgr
+
+    return _compose_bgr(foreground, background, alpha, destination)
 
 
 def room_blur(frame, alpha, sigma: float):  # noqa: ANN001, ANN202
@@ -980,6 +1054,8 @@ def room_blur(frame, alpha, sigma: float):  # noqa: ANN001, ANN202
     import numpy as np
 
     cv2 = _cv2()
+    if getattr(alpha, "dtype", None) is not None and alpha.dtype.kind == "u":
+        alpha = alpha.astype(np.float32) * np.float32(1.0 / 255.0)
     height, width = frame.shape[:2]
     long_side = max(height, width, 1)
     if long_side > 240:
@@ -1005,13 +1081,18 @@ def room_blur(frame, alpha, sigma: float):  # noqa: ANN001, ANN202
     return blurred
 
 
-def paint_frame(frame, effect: CameraEffect, profile: CutProfile, previous):  # noqa: ANN001, ANN202
+def paint_frame(frame, effect: CameraEffect, profile: CutProfile, previous, destination=None):  # noqa: ANN001, ANN202
     """Cut and composite `frame` with `profile`. Returns the picture and the small matte."""
+    stages = _SEGMENTER._stages
     started = time.perf_counter()
     alpha = _SEGMENTER.infer(frame, profile)
     infer_ms = (time.perf_counter() - started) * 1000.0
     composed = time.perf_counter()
+    matte_started = composed
     full, small = prepare_alpha(alpha, frame, previous, profile.refine)
+    if stages is not None:
+        stages.add("matte", matte_started)
+    background_started = time.perf_counter()
     if effect.background == "blur":
         sigma = max(14.0, frame.shape[1] / 28.0)
         background = room_blur(frame, full, sigma)
@@ -1019,7 +1100,12 @@ def paint_frame(frame, effect: CameraEffect, profile: CutProfile, previous):  # 
         background = _SEGMENTER.background_for(frame, effect)
         if background.shape[:2] != frame.shape[:2]:
             background = _cover(background, frame.shape[1], frame.shape[0])
-    painted = compose_bgr(frame, background, full)
+    if stages is not None:
+        stages.add("background", background_started)
+    blend_started = time.perf_counter()
+    painted = compose_bgr(frame, background, full, destination)
+    if stages is not None:
+        stages.add("composite", blend_started)
     compose_ms = (time.perf_counter() - composed) * 1000.0
     return painted, small, infer_ms, compose_ms
 
@@ -1039,7 +1125,7 @@ def blend(frame, mask, effect: CameraEffect):  # noqa: ANN001, ANN202
         background = _SEGMENTER.background_for(frame, effect)
         if background.shape[:2] != frame.shape[:2]:
             background = _cover(background, frame.shape[1], frame.shape[0])
-    return compose_bgr(frame, background, alpha)
+    return compose_bgr(frame, background, alpha).copy()
 
 
 def composite_frame(frame, effect: CameraEffect):  # noqa: ANN001, ANN202
@@ -1047,7 +1133,7 @@ def composite_frame(frame, effect: CameraEffect):  # noqa: ANN001, ANN202
         return frame
     profile = _SEGMENTER.choose(frame, effect.quality, effect.background)
     painted, _small, _infer_ms, _compose_ms = paint_frame(frame, effect, profile, None)
-    return painted
+    return painted.copy()
 
 
 def apply_preview(path: Path, effect: CameraEffect) -> Path:
@@ -1112,6 +1198,7 @@ class CameraFeed:
         self._write_fd: int | None = None
         self._closed = False
         self._opened_size = (0, 0)
+        self._last_write_mono: float | None = None
 
     def start(self, device: str, size: tuple[int, int], effect: CameraEffect) -> tuple[int, tuple[int, int]]:
         if effect.needs_segmentation:
@@ -1160,6 +1247,9 @@ class CameraFeed:
     def _run(self, device: str, width: int, height: int, effect: CameraEffect) -> None:
         cap = None
         capture = None
+        segment = None
+        stages = StageLog()
+        flush = {"array": None}
         try:
             cv2 = _cv2()
             cv2.setNumThreads(1)
@@ -1183,122 +1273,276 @@ class CameraFeed:
                 f"fps={cap.get(cv2.CAP_PROP_FPS):.2f} format={fourcc_name!r}",
             )
             self._ready.set()
+            from .composite import native_load_error, using_native
+
+            if using_native():
+                log("info", "Portable blender loaded.", "blend.so")
+            else:
+                log("warn", "Portable blender is unavailable.", native_load_error())
+            _SEGMENTER._stages = stages
             slot: dict = {"item": None, "dropped": 0}
             slot_lock = threading.Lock()
             slot_ready = threading.Event()
 
             def _capture() -> None:
                 frame_id = 0
+                previous_ns = None
                 while not self._stop.is_set():
+                    started = time.perf_counter()
                     ok, frame = cap.read()
+                    stages.add("camera_read", started)
                     if not ok or frame is None:
                         time.sleep(0.02)
                         continue
                     if frame.shape[1] != actual_w or frame.shape[0] != actual_h:
                         frame = cv2.resize(frame, (actual_w, actual_h))
-                    item = (frame_id, time.monotonic_ns(), frame)
+                    now_ns = time.monotonic_ns()
+                    if previous_ns is not None:
+                        stages.add_value("arrival", (now_ns - previous_ns) / 1_000_000)
+                    previous_ns = now_ns
+                    item = (frame_id, now_ns, frame)
                     frame_id += 1
                     with slot_lock:
                         if slot["item"] is not None:
                             slot["dropped"] += 1
+                            stages.capture_dropped += 1
                         slot["item"] = item
+                        stages.max_capture_queued = max(stages.max_capture_queued, 1)
                         slot_ready.set()
+                    stages.captured += 1
 
             capture = threading.Thread(target=_capture, name="vmss-camera-capture", daemon=True)
             capture.start()
-            previous = None
-            profile: CutProfile | None = None
-            failures = 0
+            # Two pictures. The writer owns one while it is on the pipe.
+            # Segmentation reuses the other, or the queued one if the writer
+            # has not taken it yet. The queue never holds more than one frame.
+            import numpy as np
+
+            buffers = {"pair": None}
+            holding = {"array": None}
+            outgoing: dict = {"array": None, "meta": None, "replaced": 0}
+            outgoing_lock = threading.Lock()
+            outgoing_ready = threading.Event()
+            profile_box: dict = {"profile": None}
+
+            def _borrow():
+                with outgoing_lock:
+                    for candidate in buffers["pair"]:
+                        if candidate is not outgoing["array"] and candidate is not holding["array"]:
+                            return candidate
+                    queued = outgoing["array"]
+                    outgoing["array"] = None
+                    outgoing["meta"] = None
+                    outgoing["replaced"] += 1
+                    stages.encode_replaced += 1
+                    outgoing_ready.clear()
+                    return queued
+
+            def _segment() -> None:
+                previous = None
+                failures = 0
+                while not self._stop.is_set():
+                    waited = time.perf_counter()
+                    if not slot_ready.wait(0.2):
+                        continue
+                    stages.add("segment_wait", waited)
+                    with slot_lock:
+                        item = slot["item"]
+                        dropped_now = slot["dropped"]
+                        slot["item"] = None
+                        slot["dropped"] = 0
+                        slot_ready.clear()
+                    if item is None:
+                        continue
+                    frame_id, timestamp_ns, frame = item
+                    try:
+                        profile = profile_box["profile"]
+                        if profile is None:
+                            profile = _SEGMENTER.choose(frame, effect.quality, effect.background)
+                            profile_box["profile"] = profile
+                        if buffers["pair"] is None:
+                            buffers["pair"] = [
+                                np.empty(frame.shape, np.uint8),
+                                np.empty(frame.shape, np.uint8),
+                            ]
+                        destination = _borrow()
+                        _painted, previous, infer_ms, compose_ms = paint_frame(
+                            frame, effect, profile, previous, destination
+                        )
+                        fatal = False
+                    except Exception as exc:  # noqa: BLE001
+                        failures += 1
+                        message = str(exc) or exc.__class__.__name__
+                        log("error", "Background cut failed", message)
+                        if failures < 3:
+                            continue
+                        self._error = (
+                            "Background replacement stopped so the room would not be shown. "
+                            + message
+                        )
+                        if buffers["pair"] is None:
+                            buffers["pair"] = [
+                                np.empty(frame.shape, np.uint8),
+                                np.empty(frame.shape, np.uint8),
+                            ]
+                        destination = _borrow()
+                        privacy = privacy_frame(frame.shape, effect)
+                        destination[:] = privacy
+                        infer_ms = 0.0
+                        compose_ms = 0.0
+                        fatal = True
+                    failures = 0
+                    with outgoing_lock:
+                        if outgoing["array"] is not None:
+                            outgoing["replaced"] += 1
+                            stages.encode_replaced += 1
+                        outgoing["array"] = destination
+                        outgoing["meta"] = (
+                            frame_id,
+                            timestamp_ns,
+                            infer_ms,
+                            compose_ms,
+                            dropped_now,
+                            fatal,
+                        )
+                        stages.max_writer_queued = max(stages.max_writer_queued, 1)
+                        outgoing_ready.set()
+                    if fatal:
+                        break
+
+            segment = threading.Thread(target=_segment, name="vmss-camera-segment", daemon=True)
+            segment.start()
             origin_mono: float | None = None
             origin_ts: int | None = None
-            stats = {"out": 0, "dropped": 0, "infer_ms": [], "compose_ms": []}
             last_log = time.monotonic()
             while not self._stop.is_set():
-                if not slot_ready.wait(0.2):
+                waited = time.perf_counter()
+                if not outgoing_ready.wait(0.2):
                     continue
-                with slot_lock:
-                    item = slot["item"]
-                    dropped_now = slot["dropped"]
-                    slot["item"] = None
-                    slot["dropped"] = 0
-                    slot_ready.clear()
-                if item is None:
+                stages.add("writer_wait", waited)
+                with outgoing_lock:
+                    array = outgoing["array"]
+                    meta = outgoing["meta"]
+                    outgoing["array"] = None
+                    outgoing["meta"] = None
+                    outgoing["replaced"] = 0
+                    holding["array"] = array
+                    outgoing_ready.clear()
+                if array is None or meta is None:
+                    holding["array"] = None
                     continue
-                _frame_id, timestamp_ns, frame = item
-                try:
-                    if profile is None:
-                        profile = _SEGMENTER.choose(frame, effect.quality, effect.background)
-                    painted, previous, infer_ms, compose_ms = paint_frame(
-                        frame, effect, profile, previous
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    failures += 1
-                    message = str(exc) or exc.__class__.__name__
-                    log("error", "Background cut failed", message)
-                    if failures < 3:
-                        continue
-                    self._error = (
-                        "Background replacement stopped so the room would not be shown. "
-                        + message
-                    )
-                    self._write_all(np_bytes(privacy_frame(frame.shape, effect)))
+                frame_id, timestamp_ns, infer_ms, compose_ms, _dropped_now, fatal = meta
+                if not fatal:
+                    paced = time.perf_counter()
+                    self._pace(origin_mono, origin_ts, timestamp_ns)
+                    if origin_mono is None:
+                        origin_mono = time.monotonic()
+                        origin_ts = timestamp_ns
+                    stages.add("pace", paced)
+                pipe_started = time.perf_counter()
+                wrote = self._write_all(array)
+                stages.add("pipe", pipe_started)
+                holding["array"] = None
+                if not wrote:
                     break
-                failures = 0
-                self._pace(origin_mono, origin_ts, timestamp_ns)
-                if origin_mono is None:
-                    origin_mono = time.monotonic()
-                    origin_ts = timestamp_ns
-                if self._stop.is_set() or not self._write_all(np_bytes(painted)):
+                flush["array"] = array
+                if fatal:
                     break
-                stats["out"] += 1
-                stats["dropped"] += dropped_now
-                stats["infer_ms"].append(infer_ms)
-                stats["compose_ms"].append(compose_ms)
+                if stages.last_written_id >= 0 and frame_id > stages.last_written_id + 1:
+                    stages.skipped_ids += frame_id - stages.last_written_id - 1
+                stages.last_written_id = frame_id
+                stages.written += 1
+                stages.add_value("infer_total", infer_ms)
+                stages.add_value("compose_total", compose_ms)
                 now = time.monotonic()
-                if now - last_log >= 5.0 and stats["infer_ms"]:
-                    elapsed = now - last_log
-                    infer_samples = sorted(stats["infer_ms"])
-                    compose_samples = sorted(stats["compose_ms"])
-                    genuine = stats["out"] / elapsed if elapsed else 0.0
-                    log(
-                        "info",
-                        "Background timing",
-                        (
-                            f"genuine_fps={genuine:.1f} processed={stats['out']} "
-                            f"dropped={stats['dropped']} "
-                            f"model={profile.model if profile else '-'} "
-                            f"provider={profile.provider if profile else '-'} "
-                            f"infer_p50_ms={infer_samples[len(infer_samples) // 2]:.0f} "
-                            f"compose_p50_ms={compose_samples[len(compose_samples) // 2]:.0f}"
-                        ),
-                    )
-                    stats = {"out": 0, "dropped": 0, "infer_ms": [], "compose_ms": []}
+                if now - last_log >= 5.0:
+                    self._log_stages(stages, profile_box["profile"], now - last_log)
                     last_log = now
         except Exception as exc:  # noqa: BLE001
             self._error = str(exc) or exc.__class__.__name__
         finally:
             self._ready.set()
             self._stop.set()
+            if segment is not None:
+                segment.join(timeout=1.0)
             if capture is not None:
                 capture.join(timeout=1.0)
+            # FFmpeg 4.4 drops the last passthrough frame because its duration
+            # is only known when another frame arrives. Repeat it once. On this
+            # version that trailer is the frame that is discarded.
+            trailer = flush["array"]
+            if trailer is not None and self._write_fd is not None:
+                self._write_all(trailer, finish=True)
             if cap is not None:
                 cap.release()
             self._close_write()
+            _SEGMENTER._stages = None
+            if stages.written or stages.captured:
+                self._log_stages(stages, None, None)
+
+    def _log_stages(self, stages: StageLog, profile: CutProfile | None, elapsed: float | None) -> None:
+        samples = stages.take()
+        window = len(samples.get("pipe") or [])
+        parts = []
+        for name in (
+            "arrival",
+            "camera_read",
+            "segment_wait",
+            "preprocess",
+            "inference",
+            "matte",
+            "background",
+            "composite",
+            "writer_wait",
+            "pace",
+            "pipe",
+            "infer_total",
+            "compose_total",
+        ):
+            values = samples.get(name)
+            if not values:
+                continue
+            parts.append(
+                f"{name}={percentile(values, 0.5):.1f}/{percentile(values, 0.95):.1f}/{percentile(values, 0.99):.1f}"
+            )
+        rate = ""
+        if elapsed and window:
+            rate = f"written_fps={window / elapsed:.1f} "
+        log(
+            "info",
+            "Background timing",
+            (
+                f"{rate}captured={stages.captured} written_id={stages.last_written_id} "
+                f"capture_dropped={stages.capture_dropped} encode_replaced={stages.encode_replaced} "
+                f"skipped_ids={stages.skipped_ids} "
+                f"queue_capture={stages.max_capture_queued} queue_writer={stages.max_writer_queued} "
+                f"model={profile.model if profile else '-'} "
+                f"provider={profile.provider if profile else '-'} "
+                + " ".join(parts)
+            ),
+        )
 
     def _pace(self, origin_mono: float | None, origin_ts: int | None, timestamp_ns: int) -> None:
-        if origin_mono is None or origin_ts is None:
-            return
-        target = origin_mono + max(0.0, (timestamp_ns - origin_ts) / 1_000_000_000)
+        now = time.monotonic()
+        target = now
+        if origin_mono is not None and origin_ts is not None:
+            target = max(target, origin_mono + max(0.0, (timestamp_ns - origin_ts) / 1_000_000_000))
+        # The raw pipe's timebase is 1/30. Two writes inside one tick become
+        # one timestamp and FFmpeg discards a picture.
+        if self._last_write_mono is not None:
+            target = max(target, self._last_write_mono + _TICK_S)
         while not self._stop.is_set() and time.monotonic() < target:
-            time.sleep(0.004)
+            time.sleep(0.001)
+        self._last_write_mono = time.monotonic()
 
-    def _write_all(self, payload: bytes) -> bool:
+    def _write_all(self, payload, finish: bool = False) -> bool:  # noqa: ANN001
         fd = self._write_fd
         if fd is None:
             return False
-        view = memoryview(payload)
-        while view:
-            if self._stop.is_set():
+        view = memoryview(payload).cast("B")
+        started = False
+        while len(view):
+            if self._stop.is_set() and not finish and not started:
                 return False
             _, writable, _ = select.select([], [fd], [], 0.05)
             if not writable:
@@ -1311,6 +1555,7 @@ class CameraFeed:
                 return False
             if written <= 0:
                 return False
+            started = True
             view = view[written:]
         return True
 

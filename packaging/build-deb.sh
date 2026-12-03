@@ -26,9 +26,15 @@ dst = Path("${APP}") / "screen_recorder"
 shutil.copytree(
     src,
     dst,
-    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.so"),
 )
 PY
+
+# The blender is built here so an installed copy does not need a compiler.
+# Flags stay portable. Do not add an architecture tune or an AVX switch.
+gcc -O3 -fPIC -shared \
+  -o "${APP}/screen_recorder/native/blend.so" \
+  "${APP}/screen_recorder/native/blend.c"
 
 cat > "${PKG}/usr/bin/screen-recorder" <<'EOF'
 #!/usr/bin/env python3

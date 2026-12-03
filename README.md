@@ -176,3 +176,7 @@ and copyright notice are included.
 VMSS is actively evolving. The X11 capture path is established; Wayland capture
 uses the standard Portal and PipeWire architecture, but should be tested on the
 specific GNOME, KDE, or other Wayland desktop environment you use.
+
+Version 0.1.12 speeds up background compositing. It does not improve the cut.
+Furniture can still be kept, and hair separation is still unresolved. See
+[CHANGELOG.md](CHANGELOG.md).

@@ -19,6 +19,33 @@ from .devices import require_ffmpeg, screen_size
 from .effects import CameraEffect, camera_capture_size, camera_filter, output_shape_chain
 from .preview import RECORD_PREVIEW_PATH
 
+_FPS_MODE: bool | None = None
+
+
+def output_sync_args(ffmpeg: str) -> list[str]:
+    """Keep one stored frame per submitted frame.
+
+    FFmpeg 5 renamed `-vsync 0` to `-fps_mode passthrough`. Ubuntu 22.04's
+    FFmpeg 4.4 only has `-vsync`, and that mode still drops the final frame
+    unless the writer sends one trailer after the real frames.
+    """
+    global _FPS_MODE
+    if _FPS_MODE is None:
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-h", "full"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            _FPS_MODE = "-fps_mode" in result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            _FPS_MODE = False
+    if _FPS_MODE:
+        return ["-fps_mode", "passthrough"]
+    return ["-vsync", "0"]
+
 # A positive calibration advances audio relative to video. It is deliberately
 # per-device and saved by sync.py; there is no global hardware guess.
 DEFAULT_AUDIO_ADVANCE_MS = 0
@@ -809,6 +836,10 @@ class Recorder:
         ]
         if audio_map:
             cmd += ["-c:a", "aac", "-b:a", "192k"]
+        # Camera-only frames already carry their capture time. The default
+        # CFR mode invents pictures when a matte arrives late.
+        if config.camera_feed and not config.include_screen:
+            cmd += output_sync_args(ffmpeg)
         cmd += ["-max_muxing_queue_size", "9999", str(output)]
 
         # Second output is JPEG-only (no audio) — does not remux A/V of the MP4.

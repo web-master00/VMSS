@@ -28,11 +28,17 @@ screen-recorder
 
 ## Update an existing installation
 
-Run the installer again after changing the project:
+Open VMSS, stop any recording, and press **Update**. Approve the password window. VMSS installs `vmss_latest_all.deb` from the project and restarts. The window title should then read **VMSS 0.1.12**, and the first log line should contain `version=0.1.12`.
+
+The same package can be installed by hand:
 
 ```bash
-cd "/home/armine/Desktop/Screen Recorder" && bash install.sh
+curl -L -o /tmp/vmss_latest_all.deb https://github.com/web-master00/VMSS/raw/main/dist/vmss_latest_all.deb
+sudo apt-get install --reinstall -y /tmp/vmss_latest_all.deb
+dpkg-query -W -f 'installed ${Package} ${Version}\n' vmss
 ```
+
+A compiler is not required. The portable blender is already inside the package.
 
 ## Uninstall
 
@@ -50,6 +56,18 @@ Follow new log entries live:
 
 ```bash
 tail -f ~/.local/share/vmss/vmss.log
+```
+
+After updating to 0.1.12, record a camera clip with a background and then check:
+
+- `VMSS started` contains `version=0.1.12`.
+- `Portable blender loaded` appears. `Portable blender is unavailable` means the OpenCV fallback is in use.
+- `Background timing` lines list `captured`, `written_id`, `capture_dropped`, `skipped_ids`, `inference`, and `composite`.
+
+Copy the whole file when sending a report:
+
+```bash
+cp ~/.local/share/vmss/vmss.log ~/Videos/vmss-0.1.12.log
 ```
 
 ## Check the current desktop session
