@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from screen_recorder.devices import capture_backend, mjpeg_mode_from_listing, session_type
@@ -102,6 +105,9 @@ class CaptureBackendTests(unittest.TestCase):
         self.assertIn("-vsync", command)
         self.assertEqual(command[command.index("-vsync") + 1], "0")
         self.assertNotIn("-fps_mode", command)
+        timeline = Recorder()._timeline_plan(config)
+        self.assertIn("passthrough, no fps lock", timeline)
+        self.assertNotIn("locks to", timeline)
 
     def test_the_sharpest_30fps_mjpeg_mode_is_chosen(self) -> None:
         listing = """
@@ -118,6 +124,24 @@ class CaptureBackendTests(unittest.TestCase):
                         Interval: Discrete 0.033s (30.000 fps)
         """
         self.assertEqual(mjpeg_mode_from_listing(listing), (1920, 1080))
+
+    def test_frame_gap_uses_the_requested_rate(self) -> None:
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("ffmpeg is not installed")
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "slow.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=32x32:r=2:d=1",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path),
+                ],
+                check=True,
+            )
+            data = Recorder.probe_file_data(path, requested_fps=30)
+        self.assertIn("stored_fps=", data["frame_check"])
+        self.assertIn("requested_fps=30", data["frame_check"])
+        self.assertGreaterEqual(data["video_frame_gap"], 20)
 
 
 if __name__ == "__main__":

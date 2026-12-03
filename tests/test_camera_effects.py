@@ -20,8 +20,11 @@ from screen_recorder.background import (
     ease_outline,
     hold_mask,
     matting_input_size,
+    format_delivery,
+    pace_due,
     pick_profile,
     shift_mask,
+    skipped_frames,
     fit_matte,
     privacy_frame,
     select_providers,
@@ -216,7 +219,7 @@ class BackgroundBlendTests(unittest.TestCase):
     def test_a_slow_model_is_not_used_when_a_fast_one_fits(self) -> None:
         slow = CutProfile("modnet", "CPUExecutionProvider", True, 80.0)
         fast_plain = CutProfile("selfie", "opencv-dnn", False, 18.0)
-        fast_refine = CutProfile("selfie", "opencv-dnn", True, 27.0)
+        fast_refine = CutProfile("selfie", "opencv-dnn", True, 22.0)
         detailed = CutProfile("modnet", "CUDAExecutionProvider", True, 12.0)
         auto = pick_profile([slow, fast_plain, fast_refine], "auto")
         self.assertEqual(auto.model, "selfie")
@@ -227,6 +230,133 @@ class BackgroundBlendTests(unittest.TestCase):
         self.assertEqual(high.provider, "CUDAExecutionProvider")
         fallback = pick_profile([slow, fast_plain], "high")
         self.assertEqual(fallback.model, "selfie")
+        # A model whose median equals the frame budget, with a worse p95,
+        # does not beat a faster cut that still has headroom.
+        barely = CutProfile("modnet", "CPUExecutionProvider", False, 34.0, 37.0)
+        auto_again = pick_profile([barely, fast_plain, fast_refine], "auto")
+        self.assertEqual(auto_again.model, "selfie")
+        self.assertTrue(auto_again.refine)
+
+    def test_a_startup_stall_is_not_added_to_later_frames(self) -> None:
+        tick = 1.0 / 30.0
+        # The first frame was captured at 0 and is ready only after a 500 ms
+        # model measurement. It is written then, not held for another 500 ms.
+        first = pace_due(0.500, 0.000, None, tick)
+        self.assertAlmostEqual(first, 0.500, places=3)
+        # The next camera frame is already captured by the time it is ready.
+        second = pace_due(0.570, 0.560, first, tick)
+        self.assertAlmostEqual(second, 0.570, places=3)
+        self.assertLess(second - first, 0.080)
+        # A one second stall behaves the same way.
+        late_first = pace_due(1.000, 0.000, None, tick)
+        following = pace_due(1.080, 1.060, late_first, tick)
+        self.assertLess(following - late_first, 0.090)
+
+    def test_a_natural_camera_cadence_is_written_when_it_arrives(self) -> None:
+        tick = 1.0 / 30.0
+        last = None
+        extra = 0.0
+        # About 14 fps, the arrival interval measured on the test webcam.
+        # Each frame is ready a few milliseconds after capture.
+        for index in range(40):
+            captured = index * 0.070
+            ready = captured + 0.004
+            due = pace_due(ready, captured, last, tick)
+            extra += due - ready
+            last = due
+        self.assertLess(extra, tick)
+        # A steady 30 fps stream stays on that cadence too.
+        last = None
+        extra = 0.0
+        for index in range(40):
+            captured = index * tick
+            ready = captured + 0.002
+            due = pace_due(ready, captured, last, tick)
+            extra += due - ready
+            last = due
+        self.assertLess(extra, tick)
+
+    def test_frames_stay_one_tick_apart_when_they_arrive_together(self) -> None:
+        tick = 1.0 / 30.0
+        first = pace_due(1.000, 0.990, None, tick)
+        burst = pace_due(1.010, 1.005, first, tick)
+        self.assertAlmostEqual(burst, first + tick, places=3)
+
+    def test_irregular_arrivals_follow_the_camera(self) -> None:
+        tick = 1.0 / 30.0
+        # ready time, capture time. Gaps are 20, 80, 25 and 200 ms.
+        events = [
+            (0.000, 0.000),
+            (0.020, 0.015),
+            (0.100, 0.095),
+            (0.125, 0.120),
+            (0.330, 0.320),
+        ]
+        last = None
+        written = []
+        for ready, captured in events:
+            due = pace_due(ready, captured, last, tick)
+            written.append(due)
+            last = due
+        gaps = [b - a for a, b in zip(written, written[1:])]
+        self.assertGreaterEqual(min(gaps), tick - 0.001)
+        self.assertGreater(gaps[1], 0.060)
+        self.assertGreater(gaps[3], 0.180)
+        self.assertLess(max(gaps), 0.400)
+
+    def test_slow_encoding_does_not_add_a_fixed_wait(self) -> None:
+        tick = 1.0 / 30.0
+        last = pace_due(0.100, 0.030, None, tick)
+        # The encoder is already 100 ms late. The next frame is written when
+        # it is ready, not 400 ms after that.
+        nxt = pace_due(0.200, 0.063, last, tick)
+        self.assertAlmostEqual(nxt, 0.200, places=3)
+
+    def test_variable_frame_rate_tracks_arrivals(self) -> None:
+        tick = 1.0 / 30.0
+        last = None
+        written = []
+        # 15 fps, then 30 fps. Capture is slightly before the frame is ready.
+        for step in (1 / 15, 1 / 15, 1 / 30, 1 / 30):
+            captured = 0.0 if not written else written[-1] + step - 0.005
+            ready = captured + 0.005
+            due = pace_due(ready, captured, last, tick)
+            written.append(due)
+            last = due
+        gaps = [b - a for a, b in zip(written, written[1:])]
+        self.assertGreater(gaps[0], 0.060)
+        self.assertAlmostEqual(gaps[2], tick, places=2)
+
+    def test_replaced_frame_ids_are_counted(self) -> None:
+        self.assertEqual(skipped_frames(-1, 0), 0)
+        self.assertEqual(skipped_frames(0, 1), 0)
+        self.assertEqual(skipped_frames(0, 2), 1)
+        self.assertEqual(skipped_frames(2, 5), 2)
+
+    def test_a_stopped_writer_does_not_hold_a_late_frame(self) -> None:
+        # Shutdown writes the last frame without pacing. A frame that is
+        # already late is due immediately, so a stop mid-recording does not
+        # invent another wait.
+        tick = 1.0 / 30.0
+        due = pace_due(5.000, 4.200, 4.900, tick)
+        self.assertAlmostEqual(due, 5.000, places=3)
+
+    def test_delivery_report_names_each_rate(self) -> None:
+        text = format_delivery(
+            {
+                "negotiated_fps": 30.0,
+                "acquisition_fps": 14.5,
+                "writer_fps": 2.1,
+                "capture_dropped": 6,
+                "encode_replaced": 448,
+                "skipped_ids": 448,
+                "pace_p50_ms": 450.0,
+            }
+        )
+        self.assertIn("negotiated_fps=30.00", text)
+        self.assertIn("acquisition_fps=14.50", text)
+        self.assertIn("writer_fps=2.10", text)
+        self.assertIn("writer_replacements=448", text)
 
     def test_the_camera_feed_can_be_created_before_a_size_is_known(self) -> None:
         feed = CameraFeed()

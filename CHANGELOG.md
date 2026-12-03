@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.13
+
+Recording timing. The segmentation model is unchanged, and AI training stays paused.
+
+### Improvements
+
+- A startup delay is no longer repeated on every later frame. The model measurement runs before FFmpeg and the audio input start. A frame that has already been captured is written when it is ready. The only extra wait is one 1/30 second after the previous write, so two pictures do not share one timestamp.
+- Automatic model selection uses a sustained sample. It includes compositing, keeps the 95th percentile, and leaves 8 ms of headroom. A slower model is not chosen only because its median matches the frame budget.
+- The diagnostic log reports the requested recording rate separately from the rate stored in the file. A slow file no longer looks like a perfect frame count. Segmented camera recordings are described as passthrough.
+
+### Not yet validated on a physical webcam
+
+- The camera open now asks the driver for four buffers and sets the frame rate again afterwards. On the previous one-buffer open, OpenCV reads were about 67–70 ms while the camera still reported 30 fps, and the direct FFmpeg path stored 25 fps from the same camera. The four-buffer request is intended to close that gap. It has not been recorded on physical hardware, so this release does not claim a higher camera frame rate.
+
+### Still unresolved
+
+- Furniture removal is unresolved. A chair, radiator, or similar object can still be kept with the person.
+- Hair separation is unresolved. Fine edges are still the selfie model's matte.
+- No new segmentation model, image filter, or pipeline redesign is included.
+- The extra audio lead seen on the 2 fps recordings came from holding video frames. The roughly 250 ms lead that also appears on a healthy direct recording is unchanged. No fixed audio offset was added, and a microphone clap was not run for this release.
+
 ## 0.1.12
 
 Recording performance. The segmentation model is unchanged.

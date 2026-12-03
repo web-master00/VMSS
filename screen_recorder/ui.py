@@ -1194,7 +1194,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 (
                     f"v4l2 device={config.camera_device} wallclock=yes "
                     f"cap={cap[0]}x{cap[1]} "
-                    f"@30fps mjpeg · filter_fps={config.fps} "
+                    f"@30fps mjpeg · "
+                    f"{'passthrough (no fps lock)' if config.camera_feed and not config.include_screen else f'filter_fps={config.fps}'} "
                     f"pip={config.camera_width}x{config.camera_height}"
                     if config.include_camera
                     else "disabled"
@@ -1402,7 +1403,9 @@ class MainWindow(Gtk.ApplicationWindow):
 
         if path is not None and path.exists():
             probe_data = self.app.recorder.probe_file_data(
-                path, audio_advance_ms=self._active_audio_advance_ms
+                path,
+                audio_advance_ms=self._active_audio_advance_ms,
+                requested_fps=self.app.recorder.requested_video_fps,
             )
             if probe_data.get("error"):
                 self._emit_log("warn", "ffprobe stream timing", str(probe_data["error"]))
@@ -1439,6 +1442,11 @@ class MainWindow(Gtk.ApplicationWindow):
                     self._emit_log(duration_level, "A/V stream duration check", duration_check)
                 frame_check = probe_data.get("frame_check")
                 if frame_check:
+                    delivery = self.app.recorder.last_delivery
+                    if delivery:
+                        from .background import format_delivery
+
+                        frame_check = f"{frame_check} · {format_delivery(delivery)}"
                     frame_gap = probe_data.get("video_frame_gap")
                     frame_level = "warn" if isinstance(frame_gap, int) and frame_gap >= 2 else "info"
                     self._emit_log(frame_level, "Video frame delivery check", frame_check)

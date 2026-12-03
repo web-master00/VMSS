@@ -28,7 +28,7 @@ screen-recorder
 
 ## Update an existing installation
 
-Open VMSS, stop any recording, and press **Update**. Approve the password window. VMSS installs `vmss_latest_all.deb` from the project and restarts. The window title should then read **VMSS 0.1.12**, and the first log line should contain `version=0.1.12`.
+Open VMSS, stop any recording, and press **Update**. Approve the password window. VMSS installs `vmss_latest_all.deb` from the project and restarts. The window title should then read **VMSS 0.1.13**, and the first log line should contain `version=0.1.13`.
 
 The same package can be installed by hand:
 
@@ -58,16 +58,20 @@ Follow new log entries live:
 tail -f ~/.local/share/vmss/vmss.log
 ```
 
-After updating to 0.1.12, record a camera clip with a background and then check:
+After updating to 0.1.13, record a camera clip with a background and then check:
 
-- `VMSS started` contains `version=0.1.12`.
+- `VMSS started` contains `version=0.1.13`.
 - `Portable blender loaded` appears. `Portable blender is unavailable` means the OpenCV fallback is in use.
-- `Background timing` lines list `captured`, `written_id`, `capture_dropped`, `skipped_ids`, `inference`, and `composite`.
+- `Background cut measured` appears before `Recording started`.
+- `Background timing` lines list `written_fps`, `pace`, `capture_dropped`, and `encode_replaced`. On a take that is not waiting out a startup stall, `pace` stays near a few milliseconds.
+- `Video frame delivery check` names `requested_fps` separately from `stored_fps`.
+
+The four-frame camera buffer in this release has not been confirmed on a physical webcam. A saved file near 15 fps, with `pace` of only a few milliseconds, means the writer fix is in place and the camera open still needs that hardware check.
 
 Copy the whole file when sending a report:
 
 ```bash
-cp ~/.local/share/vmss/vmss.log ~/Videos/vmss-0.1.12.log
+cp ~/.local/share/vmss/vmss.log ~/Videos/vmss-0.1.13.log
 ```
 
 ## Check the current desktop session

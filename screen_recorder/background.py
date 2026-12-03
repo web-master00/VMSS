@@ -44,11 +44,54 @@ _PROVIDER_ORDER = (
     "CoreMLExecutionProvider",
     "CPUExecutionProvider",
 )
-# A 30 fps frame is 33 ms. Stay under that when a model can. High quality may
-# spend a little more, and then only when the result still moves smoothly.
+# A 30 fps frame is 33 ms. The cut itself must finish with time left for the
+# pipe and the encoder, so a model that merely equals this budget is too slow.
 _FRAME_BUDGET_MS = 34.0
 _DETAIL_BUDGET_MS = 42.0
+_HEADROOM_MS = 8.0
+_MEASURE_PASSES = 8
+_MEASURE_WARMUP = 2
+# Raw video stamps each write on a 30 fps grid. Two writes inside one tick
+# share a timestamp and the second picture is dropped.
 _TICK_S = 1.0 / 30.0
+
+
+def pace_due(
+    now: float,
+    captured: float,
+    last_write: float | None,
+    tick: float = _TICK_S,
+) -> float:
+    """Monotonic time when a frame captured at ``captured`` may be written.
+
+    A capture that is already in the past is due immediately. The only extra
+    wait is one rawvideo tick after the previous write, so a stall before the
+    first frame is not added to every later frame.
+    """
+    due = captured if captured > now else now
+    if last_write is not None:
+        due = max(due, last_write + tick)
+    return due
+
+
+def skipped_frames(last_id: int, frame_id: int) -> int:
+    """How many frame ids were replaced between two frames the writer kept."""
+    if last_id >= 0 and frame_id > last_id + 1:
+        return frame_id - last_id - 1
+    return 0
+
+
+def format_delivery(stats: dict) -> str:
+    """One line of camera, writer, and pacing rates for the saved-file log."""
+    return (
+        f"negotiated_fps={stats.get('negotiated_fps', 0):.2f} "
+        f"acquisition_fps={stats.get('acquisition_fps', 0):.2f} "
+        f"writer_fps={stats.get('writer_fps', 0):.2f} "
+        f"capture_dropped={int(stats.get('capture_dropped', 0))} "
+        f"writer_replacements={int(stats.get('encode_replaced', 0))} "
+        f"skipped_ids={int(stats.get('skipped_ids', 0))} "
+        f"pace_p50_ms={stats.get('pace_p50_ms', 0):.1f}"
+    )
 
 
 class StageLog:
@@ -65,6 +108,28 @@ class StageLog:
         self.max_writer_queued = 0
         self.last_written_id = -1
         self.skipped_ids = 0
+
+    def summary(self, elapsed_s: float, negotiated_fps: float) -> dict[str, float]:
+        """Rates for the log after the recording stops. Does not clear samples."""
+        samples = self.snapshot()
+        arrival = samples.get("arrival") or []
+        pace = samples.get("pace") or []
+        elapsed = max(elapsed_s, 0.001)
+        if len(arrival) >= 2:
+            acquisition = 1000.0 / max(percentile(arrival, 0.50), 0.001)
+        else:
+            acquisition = self.captured / elapsed
+        return {
+            "negotiated_fps": float(negotiated_fps),
+            "acquisition_fps": acquisition,
+            "writer_fps": self.written / elapsed,
+            "captured": float(self.captured),
+            "written": float(self.written),
+            "capture_dropped": float(self.capture_dropped),
+            "encode_replaced": float(self.encode_replaced),
+            "skipped_ids": float(self.skipped_ids),
+            "pace_p50_ms": percentile(pace, 0.50),
+        }
 
     def add(self, name: str, started: float) -> None:
         self.add_value(name, (time.perf_counter() - started) * 1000.0)
@@ -93,6 +158,8 @@ def percentile(samples: list[float], q: float) -> float:
     ordered = sorted(samples)
     index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
     return ordered[index]
+
+
 _RUNTIME_VERSION = "1.23.2"
 _RUNTIME_DIR = Path.home() / ".local" / "share" / "vmss" / "runtime"
 _OPENCV_HINT = (
@@ -204,13 +271,13 @@ class _Segmenter:
                 "High quality portrait matting is too slow to keep the recording smooth. Using the faster cut.",
                 detail,
             )
-        elif mode == "high" and chosen.p50_ms > _DETAIL_BUDGET_MS:
+        elif mode == "high" and chosen.sustained_ms() > _DETAIL_BUDGET_MS - _HEADROOM_MS:
             log(
                 "warn",
                 "High quality cannot keep a smooth recording on this computer. Using the faster cut.",
                 detail,
             )
-        elif mode != "performance" and chosen.p50_ms > _FRAME_BUDGET_MS:
+        elif mode != "performance" and chosen.sustained_ms() > _FRAME_BUDGET_MS - _HEADROOM_MS:
             log(
                 "warn",
                 "This computer cannot cut every camera frame at 30 fps. Using the fastest cut.",
@@ -333,7 +400,7 @@ class _Segmenter:
                 profile = CutProfile(model, provider, refine, 0.0)
                 times: list[float] = []
                 previous = None
-                for _ in range(4):
+                for _ in range(_MEASURE_PASSES):
                     started = time.perf_counter()
                     alpha = self._infer_unlocked(frame, profile)
                     alpha, previous = prepare_alpha(alpha, frame, previous, refine)
@@ -343,9 +410,15 @@ class _Segmenter:
                         plate = blank
                     compose_bgr(frame, plate, alpha)
                     times.append((time.perf_counter() - started) * 1000.0)
-                samples = sorted(times[1:])
+                samples = times[_MEASURE_WARMUP:]
                 found.append(
-                    CutProfile(model, provider, refine, samples[len(samples) // 2])
+                    CutProfile(
+                        model,
+                        provider,
+                        refine,
+                        percentile(samples, 0.50),
+                        percentile(samples, 0.95),
+                    )
                 )
         return found
 
@@ -369,6 +442,14 @@ class CutProfile:
     provider: str
     refine: bool
     p50_ms: float
+    # Negative means the caller only stored a median. Sustained p95 is what
+    # the budget uses once a recording has measured several passes.
+    p95_ms: float = -1.0
+
+    def sustained_ms(self) -> float:
+        if self.p95_ms < 0:
+            return self.p50_ms
+        return max(self.p50_ms, self.p95_ms)
 
 
 def _thread_budget() -> tuple[int, int]:
@@ -380,14 +461,15 @@ def _thread_budget() -> tuple[int, int]:
 
 
 def pick_profile(measurements: list[CutProfile], mode: str) -> CutProfile:
-    """Prefer a sharper cut only while it still finishes inside the frame budget."""
+    """Prefer a sharper cut only while sustained timing still has headroom."""
     if not measurements:
         raise SegmentationUnavailable("No background model could be measured.")
     fastest = min(measurements, key=lambda item: (item.p50_ms, int(item.refine)))
     if mode == "performance":
         return fastest
     budget = _DETAIL_BUDGET_MS if mode == "high" else _FRAME_BUDGET_MS
-    within = [item for item in measurements if item.p50_ms <= budget]
+    limit = budget - _HEADROOM_MS
+    within = [item for item in measurements if item.sustained_ms() <= limit]
     if not within:
         return fastest
     return max(within, key=lambda item: (item.model == "modnet", item.refine, -item.p50_ms))
@@ -1199,6 +1281,8 @@ class CameraFeed:
         self._closed = False
         self._opened_size = (0, 0)
         self._last_write_mono: float | None = None
+        self._negotiated_fps = 0.0
+        self.delivery: dict[str, float] | None = None
 
     def start(self, device: str, size: tuple[int, int], effect: CameraEffect) -> tuple[int, tuple[int, int]]:
         if effect.needs_segmentation:
@@ -1250,6 +1334,7 @@ class CameraFeed:
         segment = None
         stages = StageLog()
         flush = {"array": None}
+        run_started = time.monotonic()
         try:
             cv2 = _cv2()
             cv2.setNumThreads(1)
@@ -1266,12 +1351,28 @@ class CameraFeed:
             self._opened_size = (actual_w, actual_h)
             fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
             fourcc_name = "".join(chr((fourcc >> (8 * i)) & 0xFF) for i in range(4))
+            self._negotiated_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
             log(
                 "info",
                 "Camera opened for the background",
                 f"asked={width}x{height} actual={actual_w}x{actual_h} "
-                f"fps={cap.get(cv2.CAP_PROP_FPS):.2f} format={fourcc_name!r}",
+                f"fps={self._negotiated_fps:.2f} format={fourcc_name!r}",
             )
+            # Measure the cut before anything is waiting on this pipe. Doing
+            # it on the first recorded frame made that frame's capture time
+            # the origin, and every later frame then waited out the same gap.
+            chosen = None
+            if effect.needs_segmentation:
+                warmup_ok, warmup = cap.read()
+                if warmup_ok and warmup is not None:
+                    try:
+                        chosen = _SEGMENTER.choose(
+                            warmup, effect.quality, effect.background
+                        )
+                    except SegmentationUnavailable as exc:
+                        self._error = str(exc)
+                        self._ready.set()
+                        return
             self._ready.set()
             from .composite import native_load_error, using_native
 
@@ -1323,7 +1424,7 @@ class CameraFeed:
             outgoing: dict = {"array": None, "meta": None, "replaced": 0}
             outgoing_lock = threading.Lock()
             outgoing_ready = threading.Event()
-            profile_box: dict = {"profile": None}
+            profile_box: dict = {"profile": chosen}
 
             def _borrow():
                 with outgoing_lock:
@@ -1412,9 +1513,8 @@ class CameraFeed:
 
             segment = threading.Thread(target=_segment, name="vmss-camera-segment", daemon=True)
             segment.start()
-            origin_mono: float | None = None
-            origin_ts: int | None = None
-            last_log = time.monotonic()
+            run_started = time.monotonic()
+            last_log = run_started
             while not self._stop.is_set():
                 waited = time.perf_counter()
                 if not outgoing_ready.wait(0.2):
@@ -1434,10 +1534,7 @@ class CameraFeed:
                 frame_id, timestamp_ns, infer_ms, compose_ms, _dropped_now, fatal = meta
                 if not fatal:
                     paced = time.perf_counter()
-                    self._pace(origin_mono, origin_ts, timestamp_ns)
-                    if origin_mono is None:
-                        origin_mono = time.monotonic()
-                        origin_ts = timestamp_ns
+                    self._pace(timestamp_ns)
                     stages.add("pace", paced)
                 pipe_started = time.perf_counter()
                 wrote = self._write_all(array)
@@ -1448,8 +1545,7 @@ class CameraFeed:
                 flush["array"] = array
                 if fatal:
                     break
-                if stages.last_written_id >= 0 and frame_id > stages.last_written_id + 1:
-                    stages.skipped_ids += frame_id - stages.last_written_id - 1
+                stages.skipped_ids += skipped_frames(stages.last_written_id, frame_id)
                 stages.last_written_id = frame_id
                 stages.written += 1
                 stages.add_value("infer_total", infer_ms)
@@ -1478,6 +1574,9 @@ class CameraFeed:
             self._close_write()
             _SEGMENTER._stages = None
             if stages.written or stages.captured:
+                self.delivery = stages.summary(
+                    time.monotonic() - run_started, self._negotiated_fps
+                )
                 self._log_stages(stages, None, None)
 
     def _log_stages(self, stages: StageLog, profile: CutProfile | None, elapsed: float | None) -> None:
@@ -1522,17 +1621,20 @@ class CameraFeed:
             ),
         )
 
-    def _pace(self, origin_mono: float | None, origin_ts: int | None, timestamp_ns: int) -> None:
-        now = time.monotonic()
-        target = now
-        if origin_mono is not None and origin_ts is not None:
-            target = max(target, origin_mono + max(0.0, (timestamp_ns - origin_ts) / 1_000_000_000))
-        # The raw pipe's timebase is 1/30. Two writes inside one tick become
-        # one timestamp and FFmpeg discards a picture.
-        if self._last_write_mono is not None:
-            target = max(target, self._last_write_mono + _TICK_S)
-        while not self._stop.is_set() and time.monotonic() < target:
-            time.sleep(0.001)
+    def _pace(self, timestamp_ns: int) -> None:
+        """Write a frame that has already been captured, one tick after the last.
+
+        ``timestamp_ns`` is the monotonic capture time. A frame whose capture
+        is already in the past is written now. A startup stall is not added
+        to the frames that follow.
+        """
+        captured = timestamp_ns / 1_000_000_000
+        while not self._stop.is_set():
+            now = time.monotonic()
+            due = pace_due(now, captured, self._last_write_mono, _TICK_S)
+            if due <= now + 0.0005:
+                break
+            time.sleep(min(0.001, due - now))
         self._last_write_mono = time.monotonic()
 
     def _write_all(self, payload, finish: bool = False) -> bool:  # noqa: ANN001
@@ -1593,8 +1695,15 @@ def _open_capture(cv2, device: str, width: int, height: int):  # noqa: ANN001, A
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, 30)
+    # One driver buffer made 1080p MJPEG miss the next camera frame: read()
+    # then blocked for two frame times while CAP_PROP_FPS still said 30.
+    # Four buffers are requested so the sensor can keep its rate. That
+    # request has not been confirmed on a physical webcam. The app still
+    # publishes only the newest frame. FPS is set again because changing
+    # the queue restarts the stream on some drivers.
     try:
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
     except Exception:  # noqa: BLE001
         pass
+    cap.set(cv2.CAP_PROP_FPS, 30)
     return cap

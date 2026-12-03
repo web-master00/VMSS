@@ -98,6 +98,8 @@ class Recorder:
         self._expected_video_frame_bytes: int | None = None
         self._camera_feed: CameraFeed | None = None
         self._feed_lock = threading.Lock()
+        self.requested_video_fps: float | None = None
+        self.last_delivery: dict | None = None
 
     @property
     def is_recording(self) -> bool:
@@ -150,6 +152,8 @@ class Recorder:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         output = config.output_dir / f"recording-{stamp}.mp4"
         feed: CameraFeed | None = None
+        self.last_delivery = None
+        self.requested_video_fps = float(config.fps)
         if config.include_camera and config.effect.needs_segmentation:
             if not config.camera_device:
                 raise RuntimeError("No camera selected")
@@ -168,6 +172,8 @@ class Recorder:
             config.camera_feed = f"pipe:{fd}"
             config.camera_feed_size = feed_size
             self._camera_feed = feed
+            if not config.include_screen:
+                self.requested_video_fps = 30.0
 
         try:
             cmd = self._build_command(ffmpeg, config, output)
@@ -255,9 +261,12 @@ class Recorder:
                 source = f"segmented {config.camera_feed} {config.effect.describe()}"
             else:
                 source = f"v4l2 {config.camera_device} look={config.effect.describe()}"
+            if config.camera_feed and not config.include_screen:
+                rate = "passthrough, no fps lock"
+            else:
+                rate = f"native ~30 fps in → filter locks to {config.fps}"
             parts.append(
-                f"[{n}] CAMERA {source} wallclock=yes "
-                f"(native ~30 fps in → filter locks to {config.fps})"
+                f"[{n}] CAMERA {source} wallclock=yes ({rate})"
             )
         return " | ".join(parts) if parts else "(none)"
 
@@ -299,6 +308,8 @@ class Recorder:
             self._camera_feed = None
         if feed is not None:
             feed.stop()
+            if feed.delivery:
+                self.last_delivery = feed.delivery
 
     def stop(self, timeout: float = 15.0) -> None:
         proc = self._proc
@@ -411,7 +422,9 @@ class Recorder:
         return " · ".join(parts) if parts else "(no streams)"
 
     @staticmethod
-    def probe_file_data(path: Path, *, audio_advance_ms: int = 0) -> dict:
+    def probe_file_data(
+        path: Path, *, audio_advance_ms: int = 0, requested_fps: float | None = None
+    ) -> dict:
         """Structured ffprobe result including a lipsync start-delta hint."""
         ffprobe = shutil.which("ffprobe")
         if not ffprobe or not path.is_file():
@@ -521,11 +534,17 @@ class Recorder:
                 "it does not by itself prove mid-stream lip-sync drift)"
             )
         if v_duration is not None and v_frame_rate is not None and v_frames is not None:
-            expected_frames = round(v_duration * v_frame_rate)
+            rate = v_frame_rate
+            if requested_fps is not None and requested_fps > 0:
+                rate = requested_fps
+            expected_frames = round(v_duration * rate)
             frame_gap = expected_frames - v_frames
+            out["stored_fps"] = v_frame_rate
+            out["requested_fps"] = rate
             out["video_frame_gap"] = frame_gap
             out["frame_check"] = (
-                f"video_frames={v_frames} expected≈{expected_frames} at {v_frame_rate:g}fps "
+                f"video_frames={v_frames} stored_fps={v_frame_rate:g} "
+                f"requested_fps={rate:g} expected≈{expected_frames} at {rate:g}fps "
                 f"frame_gap={frame_gap} (positive suggests dropped/late video frames)"
             )
         return out
